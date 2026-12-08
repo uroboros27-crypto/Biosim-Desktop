@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>BioSim v13.1</title>
+<title>BioSim v13.7</title>
 <!-- Icono de la aplicación, embebido como data URI para mantener el
      archivo 100% autocontenido: sin él, el navegador pediría /favicon.ico
      al servidor y en modo file:// dejaría un 404 en la consola. -->
@@ -4146,7 +4146,7 @@ canvas#cv{display:block;}
 
 <!-- TOPBAR -->
 <div id="topbar">
-  <div class="logo">BIO<em>SIM</em> <span style="font-size:.6rem;color:var(--text3);font-weight:400">v13.1</span></div>
+  <div class="logo">BIO<em>SIM</em> <span style="font-size:.6rem;color:var(--text3);font-weight:400">v13.7</span></div>
   <div class="menu-item" id="menuArchivo" onclick="toggleMenuArchivo(event)">Archivo
     <div class="menu-dropdown">
       <a onclick="guardarProyecto()" style="font-weight:700" title="Sobrescribe el archivo del proyecto sin preguntar. La primera vez pide dónde guardarlo.">💾 Guardar proyecto <span style="float:right;opacity:.55;font-weight:400">Ctrl+S</span></a>
@@ -5676,7 +5676,7 @@ canvas#cv{display:block;}
     </div>
   </div>
 </div>
-<div id="log"><span style="font-size:.6rem;color:var(--text3);flex-shrink:0">▶</span><div id="logTxt">BioSim v13.1 — listo · Fusión v6.8 (offline + BVH + contraventanas + confort) con v6.3: sombra parcial multipunto sobre BVH, corrección del NORTE en sombras/radiación, paneles colapsables (clic en divisores) y bootstrap reparado.</div></div>
+<div id="log"><span style="font-size:.6rem;color:var(--text3);flex-shrink:0">▶</span><div id="logTxt">BioSim v13.7 — listo · Fusión v6.8 (offline + BVH + contraventanas + confort) con v6.3: sombra parcial multipunto sobre BVH, corrección del NORTE en sombras/radiación, paneles colapsables (clic en divisores) y bootstrap reparado.</div></div>
 
 <!-- PROGRESS -->
 <div id="simProg" class="h">
@@ -5954,7 +5954,54 @@ const MATS=[
 ];
 // Track how many materials are builtin — custom mats are pushed after this index
 const _MATS_BUILTIN_COUNT = MATS.length;
-const getMat=id=>MATS.find(m=>m.id===id)||MATS[0];
+// ── v13.6 · UNA REFERENCIA DE MATERIAL QUE NO RESUELVE NO PASA EN SILENCIO ──
+// Antes: `getMat` devolvía MATS[0] —Hormigón Armado Denso— ante cualquier id
+// desconocido. Una capa de aislamiento cuya referencia se hubiera perdido
+// simulaba como hormigón, con λ 70 veces mayor, y el resultado salía
+// PLAUSIBLE: algo más de oscilación térmica y nadie lo nota. Es el peor modo
+// de fallo que puede tener un simulador, porque no se delata.
+//
+// Ahora la capa que falla se ve de color imposible, queda registrada y
+// `simular()` se niega a arrancar hasta que el usuario lo arregle.
+//
+// Las propiedades del centinela son a propósito las del hormigón: así ninguna
+// ruta de interfaz que ya funcionaba cambia de número ni se parte con un NaN
+// al pintar el panel. Lo que cambia no es el número que se muestra, es que el
+// proyecto no llega a simularse con él.
+const MAT_NO_RESUELTO = {id:'__NO_RESUELTO__', cat:'⚠ Sin resolver',
+  name:'⚠ Material no resuelto', lambda:1.75, density:2400, cp:1000,
+  sa:0.60, em:0.90, color:'#ff00ff', opacity:1.0};
+
+function getMat(id){
+  const m = MATS.find(x => x.id === id);
+  return m || MAT_NO_RESUELTO;
+}
+
+// Qué superficies piden una referencia que no existe en el catálogo.
+// Se recalcula cada vez en lugar de guardarse: el catálogo crece al importar
+// un proyecto con sus propios materiales, y lo que faltaba hace un minuto
+// puede estar resuelto ahora.
+function superficiesConMaterialNoResuelto(){
+  const ids = new Set(MATS.map(m => m.id));
+  const out = [];
+  (surfaces || []).forEach(sf => {
+    const faltan = (sf.layers || [])
+      .map(l => l && l.matId)
+      .filter(id => id !== undefined && !ids.has(id));
+    if(faltan.length) out.push({ sup: sf, faltan: Array.from(new Set(faltan)) });
+  });
+  return out;
+}
+
+// Texto del aviso, compartido por el cargador y por el bloqueo de simular().
+function _textoMaterialesNoResueltos(lista){
+  const ids = new Set();
+  lista.forEach(x => x.faltan.forEach(id => ids.add(id)));
+  const nombres = lista.slice(0, 4).map(x => x.sup.name || x.sup.id).join(', ');
+  return `${lista.length} superficie(s) con material no resuelto `
+    + `(${Array.from(ids).slice(0,4).join(', ')}${ids.size>4 ? ' y '+(ids.size-4)+' más' : ''}): `
+    + `${nombres}${lista.length>4 ? ' y '+(lista.length-4)+' más' : ''}.`;
+}
 
 // ── Surface auto-classification tag ───────────────────────────────────
 // Returns: 'ventana'|'cubierta'|'piso'|'muro'|'puerta'|'claraboya'|'adiabática'
@@ -6937,59 +6984,80 @@ function onML(){
   }
 }
 
+// ── v13.6 · PUNTO DEL MUNDO BAJO EL CURSOR ───────────────────────────────
+// Rayo desde la cámara activa a través del cursor, cortado con el plano que
+// pasa por el objetivo de órbita y mira a la cámara. Se usa ese plano y no la
+// geometría del modelo a propósito: el anclaje tiene que funcionar igual
+// apuntando a un muro que al vacío entre dos volúmenes, y con geometría el
+// punto saltaría de profundidad según lo que hubiera debajo del cursor.
+function _puntoBajoCursor(e, cam){
+  if(!cam || e == null || e.clientX == null || typeof THREE === 'undefined') return null;
+  const vc = document.getElementById('vc');
+  if(!vc) return null;
+  const rect = vc.getBoundingClientRect();
+  if(!(rect.width > 0 && rect.height > 0)) return null;   // lienzo sin medir aún
+  const ndcX =  ((e.clientX - rect.left) / rect.width)  * 2 - 1;
+  const ndcY = -((e.clientY - rect.top)  / rect.height) * 2 + 1;
+  if(!isFinite(ndcX) || !isFinite(ndcY)) return null;
+  const rc = new THREE.Raycaster();
+  rc.setFromCamera({x: ndcX, y: ndcY}, cam);
+  const nrm = new THREE.Vector3();
+  cam.getWorldDirection(nrm);
+  if(!(nrm.lengthSq() > 1e-12)) return null;
+  const plano = new THREE.Plane().setFromNormalAndCoplanarPoint(nrm, camTarget);
+  const p = new THREE.Vector3();
+  if(!rc.ray.intersectPlane(plano, p)) return null;
+  return (isFinite(p.x) && isFinite(p.y) && isFinite(p.z)) ? p : null;
+}
+
 function onWH(e){
-  // v5.8: zoom modulado — más suave y predecible.
+  // v13.6 — ZOOM ANCLADO AL CURSOR, Y REVERSIBLE.
+  //
+  // Antes: en ortográfica el zoom se centraba en el frustum, y en perspectiva
+  // el avance hacia el cursor ocurría SOLO al acercar (factor<1). Dos
+  // consecuencias, y la segunda es la que se notaba sin saber por qué:
+  //   1. Alejar no estaba anclado: el punto que uno mira se escapa.
+  //   2. El objetivo de órbita se movía al acercar y no volvía al alejar, así
+  //      que rueda arriba-abajo repetida lo hacía CAMINAR por el modelo. El
+  //      comentario de la versión anterior prometía que ir y volver devolvía
+  //      exactamente el mismo zoom: era cierto para camR y falso para
+  //      camTarget.
+  //
+  // Ahora es una homotecia alrededor del punto P bajo el cursor:
+  //      camTarget' = P + k·(camTarget − P)      camR' = k·camR
+  // Con la distancia y el frustum escalados por el mismo k, la proyección de P
+  // en pantalla no se mueve —vale igual en perspectiva y en ortográfica— y
+  // aplicar k y luego 1/k devuelve camTarget y camR EXACTOS. Que sea exacto no
+  // es casualidad: P está en el plano que pasa por camTarget perpendicular a la
+  // vista, y camTarget' queda en el plano que pasa por P, así que el segundo
+  // rayo con el cursor quieto corta en el mismo P.
   //
   // El deltaY del scroll varía mucho entre dispositivos:
   //   · Ratones con rueda discreta: ~100-120 por giro (saltos grandes)
   //   · Ratones con rueda de alta resolución: 4-15 por evento (suave)
   //   · Trackpads: pueden generar valores muy grandes en movimientos rápidos
-  //
-  // Para dar control fino sin importar el dispositivo:
-  //   1. Clamp del deltaY a ±50 — evita saltos enormes en rueda discreta.
-  //   2. Factor base reducido a 0.0010 — antes 0.0025 era muy agresivo.
-  //   3. Curva exponencial Math.exp() para escalado suave y simétrico:
-  //      un giro en una dirección y luego al revés vuelve EXACTAMENTE al
-  //      mismo zoom (las multiplicaciones consecutivas se cancelan).
-  //
-  // Resultado típico:
-  //   · Rueda discreta (deltaY=100, clampada a 50): factor ≈ 1.051 (5% por evento)
-  //   · Rueda alta resolución (deltaY=10): factor ≈ 1.010 (1% por evento)
-  //   · Rueda invertida (deltaY=-10): factor ≈ 0.990 (-1%)
+  // De ahí el clamp a ±50 y el factor base 0.0010, de v5.8, que se conservan:
+  //   · Rueda discreta (deltaY=100, clampada a 50): factor ≈ 1.051 (5%)
+  //   · Rueda de alta resolución (deltaY=10): factor ≈ 1.010 (1%)
 
   const deltaClamped = Math.max(-50, Math.min(50, e.deltaY));
   const factor = Math.exp(deltaClamped * 0.0010);
   const newCamR = Math.max(0.0001, Math.min(5000, camR*factor));
 
-  // Caso 1: ortográfico — zoom centrado al frustum
-  if(_usingOrtho && _orthoCamera){
-    camR = newCamR;
-    const def = VIEW_DEFS[_activeView];
-    const vc = document.getElementById('vc');
-    _syncOrthoCamera(def, vc.clientWidth||800, vc.clientHeight||600);
-    updateCamera();
-    return;
-  }
+  // El factor EFECTIVO, no el pedido: en los extremos del rango el clamp de
+  // camR recorta, y mover el objetivo con `factor` lo dejaría caminando
+  // mientras el zoom ya no cambia. Esto mantiene la simetría contra los topes.
+  const k = (camR > 1e-9) ? (newCamR / camR) : 1;
 
-  // Caso 2: perspectiva — dolly hacia el cursor en zoom in
-  if(factor < 1 && e.clientX != null){
-    const vc = document.getElementById('vc');
-    const rect = vc.getBoundingClientRect();
-    const ndcX = ((e.clientX - rect.left) / rect.width) * 2 - 1;
-    const ndcY = -((e.clientY - rect.top) / rect.height) * 2 + 1;
-    // Raycaster desde la cámara perspectiva actual
-    const raycaster = new THREE.Raycaster();
-    raycaster.setFromCamera({x: ndcX, y: ndcY}, camera);
-    const rayDir = raycaster.ray.direction.clone();
-    // Distancia recuperada por el zoom — la usamos para avanzar camTarget
-    const dollyDist = camR - newCamR;  // positivo en zoom in
-    // Mover camTarget en dirección al cursor. La cámara seguirá orbitando
-    // alrededor del nuevo target a la distancia newCamR.
-    camTarget.add(rayDir.multiplyScalar(dollyDist));
+  const p = _puntoBajoCursor(e, (typeof activeCamera === 'function') ? activeCamera() : camera);
+  if(p && k > 0){
+    camTarget.set(p.x + (camTarget.x - p.x)*k,
+                  p.y + (camTarget.y - p.y)*k,
+                  p.z + (camTarget.z - p.z)*k);
   }
 
   camR = newCamR;
-  updateCamera();
+  updateCamera();   // sincroniza la ortográfica por su cuenta si está activa
 }
 
 function onKey(e){
@@ -8487,6 +8555,14 @@ function updateCamera(){
   camera.position.set(x,y,z);
   camera.lookAt(camTarget);
   camera.updateProjectionMatrix();
+  // v13.6 — refrescar la matriz de mundo aquí, y no dejarlo al render.
+  // El zoom anclado lanza un rayo desde la cámara, y `setFromCamera` lee
+  // `matrixWorld`. Si solo la refrescara el render de cada frame, dos eventos
+  // de rueda llegados entre dos frames —cosa corriente en un trackpad— harían
+  // el segundo rayo con la cámara del frame anterior, mientras camTarget y
+  // camR ya han cambiado: el punto de anclaje saldría de una combinación
+  // incoherente y el objetivo derivaría. Cuesta nada y lo deja exacto.
+  camera.updateMatrixWorld(true);
 
   if(_usingOrtho && _orthoCamera){
     const def=VIEW_DEFS[_activeView];
@@ -13138,15 +13214,16 @@ function renderLib(q=''){
 // omega: diurnal angular frequency (2π/86400 rad/s)
 // Rsi=0.13, Rse=0.04 (CIBSE standard surface resistances)
 
-function calcParams(layers){
-  if(!layers||!layers.length) return{U:0.8,f:0.35,lag:6,Y:2.0,solarAbs:0.6,Ff:0.35,delta:0.08,R:1.25,Cm:50000};
-
-  // ── Tabla ISO 6946 Anexo D: resistencia de cámaras de aire NO ventiladas
-  // con superficies de alta emisividad (ε > 0.8, sin tratamiento de baja-e).
-  // R [m²K/W] en función del espesor d [m] y dirección del flujo de calor.
-  // La R satura: cavidades mayores no aumentan la resistencia (la convección
-  // domina). Para espesores intermedios se interpola linealmente.
-  function airCavityR(direction, e){
+// ── Tabla ISO 6946 Anexo D: resistencia de cámaras de aire NO ventiladas
+// con superficies de alta emisividad (ε > 0.8, sin tratamiento de baja-e).
+// R [m²K/W] en función del espesor d [m] y dirección del flujo de calor.
+// La R satura: cavidades mayores no aumentan la resistencia (la convección
+// domina). Para espesores intermedios se interpola linealmente.
+//
+// v13.2 — izada al ámbito de módulo. Vivía dentro de calcParams, y la cadena
+// de nodos de masa necesita exactamente la misma tabla: duplicarla era
+// garantizar que una de las dos copias se quedara atrás.
+function airCavityR(direction, e){
     // Tablas ISO 6946 Annex D — superficies con emisividad normal (no LowE)
     //  dirección 'wall'    : flujo horizontal (cámara vertical en muro)
     //  dirección 'ceiling' : flujo ascendente (cámara horizontal en cubierta)
@@ -13166,8 +13243,54 @@ function calcParams(layers){
         return R0 + t*(R1-R0);
       }
     }
-    return tbl[tbl.length-1][1];
+  return tbl[tbl.length-1][1];
+}
+
+// ── v13.6 · UN TOPE QUE MUERDE EN SILENCIO ES UN RESULTADO FALSEADO ──────
+// `calcParams` acota la admitancia a Y ≤ 14 W/(m²·K) —el techo práctico de
+// CIBSE— y el factor de decremento a f ∈ [0,01; 1]. Los tres límites son
+// defendibles, pero hasta ahora actuaban sin dejar rastro: si la construcción
+// de alguien los alcanzaba, el resultado salía truncado y nadie lo sabía.
+//
+// Cada caso dice algo distinto:
+//   · Y > 14    → construcción fuera del rango en que el método de
+//                 admitancias está tabulado. El número sale, pero recortado.
+//   · f > 1     → imposible en un cerramiento pasivo: el factor de decremento
+//                 no puede amplificar. Si aparece, el problema está en la
+//                 matriz armónica, no en la pared.
+//   · f < 0,01  → amortiguamiento extremo; plausible en mucha masa, pero
+//                 conviene saber que se tocó el suelo del rango.
+// Se cuentan las veces, no las superficies: `calcParams` se llama una vez por
+// construcción distinta y por ciclo de warmup, así que el número es de
+// llamadas. Para avisar basta.
+const _topes = { nY:0, maxY:0, nfAlto:0, fMax:0, nfBajo:0, fMin:Infinity };
+function _reiniciarTopes(){
+  _topes.nY = 0; _topes.maxY = 0;
+  _topes.nfAlto = 0; _topes.fMax = 0;
+  _topes.nfBajo = 0; _topes.fMin = Infinity;
+}
+function _avisarTopes(){
+  if(_topes.nY > 0){
+    log(`⚠ Admitancia recortada al techo de 14 W/(m²·K) en ${_topes.nY} cálculo(s) `
+      + `de construcción (máximo calculado ${_topes.maxY.toFixed(1)}). El método de `
+      + `admitancias no está tabulado por encima de ese valor: esas superficies `
+      + `amortiguan en el modelo menos de lo que dice su cálculo.`, 'warn');
   }
+  if(_topes.nfAlto > 0){
+    log(`⚠ Factor de decremento mayor que 1 en ${_topes.nfAlto} cálculo(s) `
+      + `(máximo ${_topes.fMax.toFixed(3)}), recortado a 1. Un cerramiento pasivo no `
+      + `puede amplificar la oscilación exterior: revise las capas de esa `
+      + `construcción (espesor nulo, λ o densidad fuera de rango).`, 'warn');
+  }
+  if(_topes.nfBajo > 0){
+    log(`ℹ Factor de decremento por debajo de 0,01 en ${_topes.nfBajo} cálculo(s) `
+      + `(mínimo ${_topes.fMin.toExponential(2)}), elevado a 0,01. Amortiguamiento `
+      + `prácticamente total — esperable con mucha masa.`, 'info');
+  }
+}
+
+function calcParams(layers){
+  if(!layers||!layers.length) return{U:0.8,f:0.35,lag:6,Y:2.0,solarAbs:0.6,Ff:0.35,delta:0.08,R:1.25,Cm:50000};
 
   // ── 1. U-value (ISO 6946) ────────────────────────────────────────
   let R=Rsi+Rse, eT=0, sa=0, Cm=0;
@@ -13279,6 +13402,7 @@ function calcParams(layers){
   const absM10 = cAbs(M10);
   let Y_raw = absM00>1e-9 ? absM10 / absM00 : U*2;
   // CIBSE physical bounds: Y ∈ [U, 14 W/m²K] (heavy concrete can exceed 8)
+  if(isFinite(Y_raw) && Y_raw > 14.0){ _topes.nY++; if(Y_raw > _topes.maxY) _topes.maxY = Y_raw; }
   const Y = Math.max(U, Math.min(14.0, isNaN(Y_raw)||!isFinite(Y_raw) ? U*2 : Y_raw));
 
   // ── Factor de decremento f (CIBSE Guide A 2015 ec. 5.11 · ISO 13786) ──
@@ -13305,7 +13429,10 @@ function calcParams(layers){
   // con la propia guía de BioSim, que indica f = 0,5–0,9 para muro másico
   // sin aislamiento.
   const absM01 = cAbs(M01);
-  const f = Math.max(0.01, Math.min(1.0, absM01>1e-9 ? 1.0/(U*absM01+1e-9) : 0.35));
+  const _fCrudo = absM01>1e-9 ? 1.0/(U*absM01+1e-9) : 0.35;
+  if(_fCrudo > 1.0){ _topes.nfAlto++; if(_fCrudo > _topes.fMax) _topes.fMax = _fCrudo; }
+  if(_fCrudo < 0.01){ _topes.nfBajo++; if(_fCrudo < _topes.fMin) _topes.fMin = _fCrudo; }
+  const f = Math.max(0.01, Math.min(1.0, _fCrudo));
 
   // ── Desfase φ en HORAS (CIBSE Guide A 2015 ec. 5.11) ───────────
   // φ = arg(M[0][1]) en radianes → horas (ciclo diurno de 24 h)
@@ -13326,6 +13453,407 @@ function calcParams(layers){
   });
 
   return{U, f, lag, Y, solarAbs:sa, Ff:f, delta:Math.sqrt(2e-7/omega), R, Cm:Cm_eff, eT};
+}
+
+// ══════════════════════════════════════════════════════════════════════
+//  v13.2 · NODO DE TEMPERATURA EN LAS PARTICIONES INTERNAS (etapas 1 y 2)
+//
+//  QUÉ HABÍA. Una partición interior entraba al balance por un solo término,
+//  la admitancia:  Q = Y·A·(Ti_media_24h − Ti). Eso representa la masa como
+//  un amortiguador cíclico, pero la partición NO tiene temperatura propia:
+//  solo puede empujar el aire hacia su propia media diaria. Y hay algo peor
+//  escondido ahí. La admitancia Y de la ISO 13786 está definida con la OTRA
+//  cara a temperatura constante, de modo que el modelo antiguo acoplaba cada
+//  partición interior a un depósito isotermo imaginario. Para un tabique de
+//  yeso de 13 mm eso daba Y = 4,5 W/m²K —prácticamente su U— cuando su
+//  admitancia efectiva real, con las dos caras al mismo aire, es 0,85: el
+//  modelo le atribuía un sumidero de calor que no existe.
+//
+//  QUÉ HAY AHORA. Cada partición interior se discretiza en una cadena de
+//  nodos RC en el espesor, con temperatura propia, y se acopla a la zona por
+//  sus DOS caras —que es donde están, las dos dentro del mismo local—.
+//
+//  DISCRETIZACIÓN. Cada capa se parte en rebanadas de espesor ≤ δ/3, siendo
+//  δ = √(2α/ω) la profundidad de penetración diaria de SU material: una
+//  rebanada más fina que eso resuelve la onda diaria. Topes de 10 rebanadas
+//  por capa y 16 en total; al pasarse se fusionan por parejas conservando
+//  masa y resistencia. La capacidad de cada nodo es ρ·cp·Δe COMPLETA, no la
+//  recortada a δ que devuelve calcParams: ese recorte es correcto para el
+//  método de admitancia y almacenaría de menos en una cadena de nodos.
+//
+//  VALIDACIÓN (contra una implementación independiente de la ISO 13786, la
+//  misma que destapó el fallo de f en v13.0), excitando con senoide de 24 h
+//  y al paso temporal que BioSim usa por defecto (1200 s):
+//     · admitancia Y, una cara con la otra constante ......... ±1,6 %
+//     · desfase ............................................. ±0,36 h
+//     · admitancia efectiva con las DOS caras al mismo aire .. ±3,1 %
+//       (contra el valor analítico de dos semi-muros con el plano central
+//        adiabático, que es lo que es una partición simétrica)
+//     · transmitancia periódica U·f ......................... −0,5 a −17 %
+//  El residuo de U·f NO es la cadena: es el integrador. Al mitad del paso
+//  temporal el error se mitad (Euler implícito es de primer orden), y con
+//  dt = 30 s baja a −1,7 % en hormigón. Subir los sub-pasos por hora de 3 a
+//  6 lo reduce a la mitad. En la etapa 1 U·f no interviene: una partición con
+//  las dos caras en la misma zona no transmite a ningún sitio.
+//
+//  LO QUE NO HACE TODAVÍA. No recibe sol (etapa 3: engancharlo al trazado
+//  interior de v13.1) y no se aplica a las particiones compartidas entre dos
+//  zonas (etapa 4). Sin sol, un muro Trombe aún no se puede simular: esto es
+//  el soporte sobre el que montarlo.
+// ══════════════════════════════════════════════════════════════════════
+
+// Interruptor de la maquinaria. En false, las particiones internas vuelven
+// al término de admitancia de v13.1 — útil para comparar.
+const _NODOS_MASA = true;
+
+// ── CUÁNTAS CARAS DE LA PARTICIÓN DAN A LA ZONA ──────────────────────
+// Un polígono interior representa un muro con DOS caras. Si la partición
+// divide el interior de la zona, las dos dan al mismo aire y la superficie
+// de intercambio es 2·A — lo físicamente correcto para un tabique divisorio.
+// En false intercambia UNA cara y el extremo opuesto queda adiabático: el
+// caso de un muro cuyo otro lado está fuera del modelo.
+//
+// POR DEFECTO, UNA CARA. No porque sea más correcto, sino porque la etapa 1
+// cambia UNA cosa: sustituir el atajo de la admitancia por un nodo con
+// temperatura propia y desfase real, sin tocar la superficie de intercambio.
+// Medido sobre ESTRATEGIAS (partición interior de 37,5 m², Cm = 182 kJ/m²K):
+//
+//    v13.1 admitancia .......... T máx 42,52 °C   oscilación 28,92 K
+//    nodo · 1 cara ............. T máx 41,22 °C (−1,30)  osc. 27,65 K
+//    nodo · 2 caras ............ T máx 35,77 °C (−6,74)  osc. 20,70 K
+//    2 caras + admitancia ...... T máx 33,57 °C (−8,95)  osc. 17,26 K  ← sonda
+//
+// Con una cara el resultado apenas se mueve, que es la señal de que la masa
+// NO se está contando dos veces. La última fila es una sonda deliberada que
+// deja la admitancia puesta además del nodo: mueve 2,2 K más en la misma
+// dirección, y es la medida de lo que valdría el error si no se retirara.
+//
+// Pasar a dos caras es una decisión de modelado, no un ajuste: duplica la
+// superficie de intercambio con la masa y vale varios grados de pico. Quien
+// monta el modelo sabe si esa partición divide el interior de la zona.
+const _NODOS_MASA_DOS_CARAS = false;
+
+const _CAD_FRAC = 3;        // rebanadas por profundidad de penetración diaria
+const _CAD_MAX_CAPA = 10;
+const _CAD_MAX_TOTAL = 16;
+
+// Cadena RC de un cerramiento, POR METRO CUADRADO.
+//   rA: resistencia de película en la cara de layers[0]
+//   rB: resistencia de película en la cara de layers[n-1]
+// Devuelve C[k] en J/(m²K), G[k] en W/(m²K) entre nodos contiguos, y las dos
+// conductancias superficiales, que ya llevan dentro la media rebanada del
+// borde correspondiente.
+function construirCadenaMasa(layers, rA, rB){
+  // v13.4 — UNA CAPA SIN MASA NO LLEVA NODO. Antes se le daba un nodo de
+  // capacidad cero, lo que además impide cualquier esquema con paso explícito
+  // (divide por C) y mete una ecuación degenerada en la cadena. Ahora su
+  // resistencia se acumula y se suma al contacto siguiente; si ya no queda
+  // nodo detrás, a la película del borde. Es lo que hace ApacheSim con las
+  // cámaras de aire: resistencias puras, sin nodo.
+  const Cs = [], des = [], lams = [], Rsep = [];
+  let Rpend = 0;                 // resistencia sin masa pendiente de asignar
+  const Rborde = [0, 0];         // [antes del primer nodo, después del último]
+  for(const l of (layers || [])){
+    const m = getMat(l.matId);
+    if(!m) continue;
+    const e = Math.max(1e-4, l.e || 0);
+    if(m._airCavity){
+      Rpend += Math.max(1e-4, airCavityR(m._airCavity, e));
+      continue;
+    }
+    const lam = Math.max(m.lambda, 1e-6);
+    const rhocp = Math.max(m.density * m.cp, 1);
+    if(rhocp <= 1){ Rpend += e / lam; continue; }
+    const alpha = lam / rhocp;
+    const delta = Math.sqrt(2 * alpha / omega);
+    const n = Math.max(1, Math.min(_CAD_MAX_CAPA, Math.ceil(e / (delta / _CAD_FRAC))));
+    const de = e / n;
+    for(let k = 0; k < n; k++){
+      if(!Cs.length) Rborde[0] += Rpend;
+      else {
+        while(Rsep.length < Cs.length) Rsep.push(0);
+        Rsep[Cs.length - 1] += Rpend;
+      }
+      Rpend = 0;
+      Cs.push(rhocp * de); des.push(de); lams.push(lam);
+    }
+  }
+  Rborde[1] += Rpend;
+  while(Rsep.length < Math.max(0, Cs.length - 1)) Rsep.push(0);
+  if(!Cs.length) return null;
+  // Tope global: fusionar por parejas conservando masa y resistencia.
+  let C = Cs, D = des, LA = lams, RS = Rsep;
+  while(C.length > _CAD_MAX_TOTAL){
+    const C2 = [], D2 = [], L2 = [], R2 = [];
+    for(let i = 0; i < C.length; ){
+      if(i + 1 < C.length){
+        const e = D[i] + D[i+1];
+        const Req = D[i] / LA[i] + D[i+1] / LA[i+1] + (RS[i] || 0);
+        C2.push(C[i] + C[i+1]); D2.push(e); L2.push(e / Math.max(Req, 1e-9));
+        R2.push(RS[i+1] || 0);
+        i += 2;
+      } else { C2.push(C[i]); D2.push(D[i]); L2.push(LA[i]); R2.push(0); i += 1; }
+    }
+    C = C2; D = D2; LA = L2; RS = R2.slice(0, Math.max(0, C2.length - 1));
+    while(RS.length < Math.max(0, C.length - 1)) RS.push(0);
+  }
+  const n = C.length;
+  const G = [];
+  for(let k = 0; k < n - 1; k++){
+    const R = D[k] / (2 * LA[k]) + D[k+1] / (2 * LA[k+1]) + (RS[k] || 0);
+    G.push(1 / Math.max(R, 1e-9));
+  }
+  return {
+    C, G, n,
+    gA: 1 / Math.max(rA + Rborde[0] + D[0] / (2 * LA[0]), 1e-9),
+    gB: 1 / Math.max(rB + Rborde[1] + D[n-1] / (2 * LA[n-1]), 1e-9)
+  };
+}
+
+// ── v13.4 · INTEGRADOR DE LA CADENA: MÉTODO θ ────────────────────────
+//
+// Hasta v13.3 la cadena se integraba con Euler implícito puro (θ = 1), que es
+// de PRIMER orden en el tiempo. Se midió que el error que quedaba frente a la
+// ISO 13786 no era la discretización espacial sino el paso temporal: añadir
+// nodos no lo bajaba, reducir Δt sí, proporcionalmente.
+//
+// Se probó el «hopscotch» de Gourlay, que es el que usa ApacheSim —paso
+// explícito e implícito a nodos alternos, sin resolver ningún sistema—. NO
+// sirve con esta discretización: su barrida explícita exige Δt < 2C/ΣG en cada
+// nodo, y un panel sándwich con chapas de 1 mm pide 274 s frente a los 1.200
+// de BioSim. Medido: 54 % de error en la admitancia de un tablero de madera de
+// un solo nodo y 22 h de desfase en el sándwich. ApacheSim puede usarlo porque
+// coloca los nodos en función del número de Fourier PARA SU PASO TEMPORAL;
+// aquí el reparto lo manda la profundidad de penetración diaria, que es otro
+// criterio. Hacerlo viable obligaría a rehacer la discretización alrededor de
+// Δt, y no daría más exactitud que la opción de abajo.
+//
+// Se adopta el MÉTODO θ: θ = 1 es Euler implícito, θ = 0,5 es Crank-Nicolson
+// (segundo orden). Conserva la estructura tridiagonal, así que la condensación
+// estática del solver sigue valiendo sin cambios. Peor error sobre diez
+// cerramientos, a Δt = 1.200 s:
+//
+//    θ       Y      U·f   desfase   monotonía ante un escalón
+//   0,50   1,0 %   8,2 %   0,24 h   el sándwich repica 0,32 K de 10
+//   0,667  1,2 %  11,2 %   0,36 h   todos monótonos
+//   1,00   1,6 %  16,6 %   0,62 h   todos monótonos   ← v13.3
+//
+// Se elige θ = 2/3: estrictamente monótono en los diez casos, un tercio menos
+// de error en la transmitancia periódica y el desfase casi a la mitad.
+// Crank-Nicolson puro daría algo más de exactitud a cambio de una oscilación
+// amortiguada en nodos muy rígidos (chapa metálica fina); con θ = 2/3 no hay
+// ninguna. Aviso honesto: solo θ = 0,5 es de segundo orden — 2/3 sigue siendo
+// de primer orden, con el coeficiente más pequeño.
+const _TH_NODO = 2/3;
+
+// Factorización de la matriz tridiagonal del método θ. La matriz no cambia
+// durante la simulación (geometría y paso fijos), así que se factoriza una vez
+// y cada sub-paso solo hace sustituciones.
+function _factorizarTri(C, G, gA, gB, dt, th){
+  const n = C.length;
+  const TH = (typeof th === 'number') ? th : 1;
+  // diagK: la diagonal de la matriz de conductancias, sin el término de
+  // capacidad. Hace falta guardarla porque el lado derecho del método θ
+  // necesita evaluar K·T en el paso anterior.
+  const diagK = new Float64Array(n);
+  diagK[0] += gA; diagK[n-1] += gB;
+  for(let k = 0; k < n - 1; k++){ diagK[k] += G[k]; diagK[k+1] += G[k]; }
+  const diag = new Float64Array(n), sup = new Float64Array(n), sub = new Float64Array(n);
+  for(let k = 0; k < n; k++) diag[k] = C[k] / dt + TH * diagK[k];
+  for(let k = 0; k < n - 1; k++){ sup[k] = -TH * G[k]; sub[k+1] = -TH * G[k]; }
+  const mm = new Float64Array(n), bb = new Float64Array(n);
+  bb[0] = diag[0];
+  for(let k = 1; k < n; k++){
+    mm[k] = sub[k] / bb[k-1];
+    bb[k] = diag[k] - mm[k] * sup[k-1];
+  }
+  return { bb, mm, sup, n, diagK, th:TH };
+}
+
+// Resuelve M·x = d con la factorización ya hecha (algoritmo de Thomas).
+function _resolverTri(fac, d, y, x){
+  const n = fac.n, bb = fac.bb, mm = fac.mm, sup = fac.sup;
+  y[0] = d[0];
+  for(let k = 1; k < n; k++) y[k] = d[k] - mm[k] * y[k-1];
+  x[n-1] = y[n-1] / bb[n-1];
+  for(let k = n - 2; k >= 0; k--) x[k] = (y[k] - sup[k] * x[k+1]) / bb[k];
+  return x;
+}
+
+// Construye las cadenas de todas las particiones internas con nodo.
+// ETAPA 1: solo superficies no exteriores, no compartidas, no adiabáticas.
+function prepararNodosMasa(zIds, dt, T0){
+  const lista = [], set = new Set();
+  if(!_NODOS_MASA || !isFinite(dt) || dt <= 0) return { lista, set, dt };
+  (surfaces || []).forEach(s => {
+    if(s.exterior) return;                              // solo superficies interiores
+    if((s.tag || autoTag(s)) === 'adiabática') return;
+    if(!(s.area > 0.01)) return;
+    const compartida = (s.partition === 'shared') && !!s.neighborZoneId
+                       && s.zoneId !== s.neighborZoneId;
+    const zi = zIds.indexOf(s.zoneId);
+    if(zi < 0) return;
+    // ── v13.4 · ORIENTACIÓN DE UNA PARTICIÓN COMPARTIDA ──────────────────
+    // Los dos lados están dentro del edificio, así que «fuera» y «dentro» no
+    // los decide la intemperie: hay que fijar una convención. BioSim ya tenía
+    // una implícita —el acoplamiento interzonal calcula paramsB con las capas
+    // INVERTIDAS—, que equivale a: la zona propia (`zoneId`) ve la ÚLTIMA capa
+    // y la vecina ve la PRIMERA. Se conserva, y es además la misma idea que
+    // usa ApacheSim, donde el «interior» de una partición interna es el lado
+    // que da al espacio con índice menor en el navegador de salas.
+    //
+    // En la cadena, el nodo 0 está en layers[0] y el nodo n−1 en la última,
+    // así que: nodo 0 → zona VECINA, nodo n−1 → zona propia. Sin una regla
+    // así, un muro con el aislamiento en una cara quedaría indefinido.
+    let ziB = -1;
+    if(compartida){
+      ziB = zIds.indexOf(s.neighborZoneId);
+      if(ziB < 0) return;        // la vecina no es térmica → la deja adiabática
+    }
+    // Las dos caras dan a aire interior: película interior en ambas.
+    const base = construirCadenaMasa(s.layers, Rsi, Rsi);
+    if(!base || base.n < 1) return;
+    const A = s.area;
+    const C = base.C.map(v => v * A);
+    const G = base.G.map(v => v * A);
+    const n = base.n;
+    // Conductancias de cara y a qué fila de zona va cada una.
+    //   compartida : nodo 0 → vecina, nodo n−1 → propia
+    //   interior   : nodo 0 → propia; el nodo n−1 solo si están las dos caras
+    const gA = base.gA * A;
+    const gB = (compartida || _NODOS_MASA_DOS_CARAS) ? base.gB * A : 0;
+    const zi0 = compartida ? ziB : zi;
+    const ziN = compartida ? zi : (_NODOS_MASA_DOS_CARAS ? zi : -1);
+    if(!C.every(isFinite) || !G.every(isFinite) || !isFinite(gA) || !isFinite(gB)) return;
+    const fac = _factorizarTri(C, G, gA, gB, dt, _TH_NODO);
+    const y = new Float64Array(n), x = new Float64Array(n), d = new Float64Array(n);
+    // El acoplamiento con cada zona en el instante n+1 lleva el peso θ; la
+    // parte (1−θ) usa la temperatura de zona del paso anterior y va al lado
+    // derecho, en acoplarNodosMasa().
+    //
+    // Se calculan DOS respuestas: S0 es cuánto se mueve cada nodo por grado
+    // de la zona que ve el nodo 0, y SN por grado de la que ve el nodo n−1.
+    // Para una partición interior con las dos caras en la misma zona ambas
+    // apuntan a la misma fila y sus efectos se suman. No es una aproximación:
+    // el sistema es lineal y la superposición es exacta.
+    const gv0 = new Float64Array(n), gvN = new Float64Array(n);
+    gv0[0]   = _TH_NODO * gA;
+    gvN[n-1] = _TH_NODO * gB;
+    const S0 = Float64Array.from(_resolverTri(fac, gv0, y, x));
+    const SN = Float64Array.from(_resolverTri(fac, gvN, y, x));
+    if(!S0.every(isFinite) || !SN.every(isFinite)) return;
+    const Cdt = Float64Array.from(C, v => v / dt);
+    lista.push({
+      sid: s.id, nombre: s.name, zi, ziB, compartida, zi0, ziN,
+      n, area: A, gA, gB, fac, S0, SN, Cdt, G,
+      Ctot: C.reduce((a, v) => a + v, 0),
+      T: new Float64Array(n).fill(isFinite(T0) ? T0 : 20),
+      Eacum: 0, Esol: 0, Uint: 0, U0: 0, qSol0: 0, qSolN: 0,
+      // Absortancia solar del acabado de la cara (layers[0], que es donde está
+      // el nodo 0) y fracción de lo absorbido que fluye hacia el muro en vez
+      // de volver al aire: Rsi·gA, con gA = 1/(Rsi + Δe/2λ).
+      alfa: (function(){ const pp = calcParams(s.layers); return (pp && isFinite(pp.solarAbs)) ? Math.max(0, Math.min(1, pp.solarAbs)) : 0.6; })(),
+      fracNodo: Math.max(0, Math.min(1, Rsi * base.gA)),
+      P: null, _d: d, _y: y, _x: x
+    });
+    set.add(s.id);
+  });
+  const porSup = new Map();
+  lista.forEach(c => porSup.set(c.sid, c));
+  return { lista, set, dt, porSup, traz: null, eB: null, w: 1 };
+}
+
+// Acoplamiento por CONDENSACIÓN ESTÁTICA (complemento de Schur).
+//
+// Añadir las filas de nodo al sistema de zonas lo haría crecer de N a N+P y
+// la eliminación gaussiana es O(n³): con 6 zonas y 20 particiones de 3 nodos
+// el solver pasaría de 216 a 287.000 operaciones por sub-paso, unas 30.000
+// veces por simulación. En vez de eso se eliminan los nodos analíticamente.
+//
+// Para cada cadena, en el paso implícito:   M·Tw = b + Gv·Tz
+// con M tridiagonal y Gv no nulo solo en las caras. Entonces
+//   Tw = M⁻¹b + (M⁻¹Gv)·Tz = P + S·Tz
+// y la ecuación de la zona, que recibe Σ g_f·(Tw_f − Tz), queda
+//   Q[zi] += gA·P₀ + gB·P_{n−1}
+//   H[zi][zi] += gA·(S₀ − 1) + gB·(S_{n−1} − 1)        (negativo: amortigua)
+// Es EXACTO, no una aproximación: el resultado es idéntico a resolver el
+// sistema completo, con coste O(n) por cadena en vez de O((N+P)³).
+//
+// La retro-sustitución de las temperaturas de los nodos se hace al principio
+// de la llamada siguiente, con la T de zona ya resuelta. Así toda la
+// maquinaria vive en una sola función y los dos puntos donde se ensambla y
+// resuelve el sistema no cambian ni una línea.
+function acoplarNodosMasa(T, H, Q, nm){
+  if(!nm || !nm.lista || !nm.lista.length) return;
+  for(const c of nm.lista){
+    const T0z = c.zi0 >= 0 ? T[c.zi0] : NaN;
+    const TNz = c.ziN >= 0 ? T[c.ziN] : NaN;
+    const Tz  = isFinite(T0z) ? T0z : TNz;      // referencia para los recortes
+    if(!isFinite(Tz)) continue;
+    const a0 = isFinite(T0z) ? T0z : 0, aN = isFinite(TNz) ? TNz : 0;
+    // 1) cerrar el paso anterior con las temperaturas de zona ya resueltas
+    if(c.P){
+      for(let k = 0; k < c.n; k++){
+        const v = c.P[k] + c.S0[k] * a0 + c.SN[k] * aN;
+        c.T[k] = isFinite(v) ? Math.max(-60, Math.min(150, v)) : Tz;
+      }
+    }
+    // 2) término libre del método θ:
+    //      (C/Δt)·T^n − (1−θ)·(K·T^n) + (1−θ)·g·Tz^n + q
+    //    El aporte solar de cada cara lo dejan las etapas 3 y 4 en c.qSol0 y
+    //    c.qSolN, ya repartidos
+    //    (ver el bloque del sol en _cibseHourBalance), y entra por el nodo 0,
+    //    que es la cara. Se trata como constante dentro del paso.
+    const om = 1 - c.fac.th, dK = c.fac.diagK, Gc = c.G, nn = c.n;
+    for(let k = 0; k < nn; k++){
+      let KT = dK[k] * c.T[k];
+      if(k > 0)      KT -= Gc[k-1] * c.T[k-1];
+      if(k < nn - 1) KT -= Gc[k]   * c.T[k+1];
+      c._d[k] = c.Cdt[k] * c.T[k] - om * KT;
+    }
+    c._d[0]      += om * c.gA * a0;
+    c._d[nn - 1] += om * c.gB * aN;
+    if(c.qSol0) c._d[0]      += c.qSol0;
+    if(c.qSolN) c._d[nn - 1] += c.qSolN;
+    const Pv = _resolverTri(c.fac, c._d, c._y, c._x);
+    c.P = Float64Array.from(Pv);
+    // 3) aportación a la ecuación de CADA zona acoplada.
+    // Cara del nodo 0: la zona zi0 recibe gA·(Tw₀ − Tz0), y Tw₀ depende de
+    // las dos temperaturas de zona, así que aparecen términos cruzados en H.
+    // Para una partición de una sola zona, zi0 y ziN coinciden y los términos
+    // se suman en la diagonal — que es justo el caso de las etapas 1 a 3.
+    if(c.zi0 >= 0 && isFinite(c.P[0])){
+      Q[c.zi0]        += c.gA * c.P[0];
+      H[c.zi0][c.zi0] += c.gA * (c.S0[0] - 1);
+      if(c.ziN >= 0)  H[c.zi0][c.ziN] += c.gA * c.SN[0];
+    }
+    if(c.ziN >= 0 && isFinite(c.P[nn-1])){
+      Q[c.ziN]        += c.gB * c.P[nn-1];
+      H[c.ziN][c.ziN] += c.gB * (c.SN[nn-1] - 1);
+      if(c.zi0 >= 0)  H[c.ziN][c.zi0] += c.gB * c.S0[nn-1];
+    }
+    // eBalance: flujo interzonal a través de la partición con masa. Antes lo
+    // contabilizaba el bloque de la fase 3, que para estas superficies ya no
+    // corre; sin esto el informe perdería la partida.
+    if(nm.eB && c.compartida && c.zi0 >= 0 && c.ziN >= 0){
+      const qA = c.gB * (c.T[nn-1] - aN);      // del muro hacia la zona propia
+      const qB = c.gA * (c.T[0]    - a0);      // del muro hacia la vecina
+      const eA = nm.eB[c.ziN], eB2 = nm.eB[c.zi0];
+      if(eA){ if(qA > 0) eA.gainShared = (eA.gainShared||0) + qA * nm.w;
+              else       eA.lossShared = (eA.lossShared||0) - qA * nm.w; }
+      if(eB2){ if(qB > 0) eB2.gainShared = (eB2.gainShared||0) + qB * nm.w;
+               else       eB2.lossShared = (eB2.lossShared||0) - qB * nm.w; }
+    }
+    // Diagnóstico de conservación: energía que la zona entrega a la masa en
+    // este paso, y energía interna almacenada. Sobre un año completo las dos
+    // deben cuadrar: una masa térmica no crea ni destruye calor, solo lo
+    // desplaza en el tiempo. Un error de signo o un acoplamiento mal armado
+    // se delata aquí y en ningún otro sitio.
+    c.Eacum += (c.gA * (a0 - c.T[0]) + c.gB * (aN - c.T[c.n-1])) * nm.dt;
+    c.Esol  += ((c.qSol0 || 0) + (c.qSolN || 0)) * nm.dt;
+    c.Uint   = 0;
+    for(let k = 0; k < c.n; k++) c.Uint += c.Cdt[k] * nm.dt * c.T[k];
+  }
 }
 
 // ─────────────────────────────────────────────────────────────────
@@ -19452,7 +19980,7 @@ function contextoSolarHora(h, DNI, DHI){
   const alto = sd.alt > 0.5;
   if(!alto){
     // Crepúsculo: sin haz directo, pero la difusa del cielo sigue entrando.
-    return { dir:_SOL_BAJO, GHI:DHI, ph:null, rho:_rhoSuelo, alt:sd.alt };
+    return { dir:_SOL_BAJO, GHI:DHI, ph:null, rho:_rhoSuelo, alt:sd.alt, az:sd.az + northAngle };
   }
   const sinA = Math.sin(sd.alt * Math.PI / 180);
   return {
@@ -19461,7 +19989,10 @@ function contextoSolarHora(h, DNI, DHI){
     ph : (_perezBalance && DHI > 0)
          ? perezHora(DNI, DHI, (90 - sd.alt) * Math.PI / 180, doy) : null,
     rho: _rhoSuelo,
-    alt: sd.alt
+    alt: sd.alt,
+    // v13.3: el azimut corregido de norte lo necesita el reparto del solar
+    // transmitido a los nodos de masa, que cachea por dirección solar.
+    az : sd.az + northAngle
   };
 }
 
@@ -19918,6 +20449,12 @@ function getShadowFactor(surfId, hr){
 // _solAirBuf[surfId]: ring buffer (24 entries) of hourly Te_sol values
 // _tiMeanBuf[zoneId]: ring buffer (24 entries) of hourly Ti values
 // ═══════════════════════════════════════════════════════════════════
+// v13.2 — cadenas de nodos de masa de las particiones internas. Se declara
+// aquí, junto a los demás estados de la simulación, y por encima de todo lo
+// que la usa para que no haya zona muerta temporal.
+let _nodosMasa = null;
+let _masaResults = {};
+
 const _solAirBuf = {};   // { [surfId]: Float32Array(24) }  — ring buffer
 const _teMeanBuf = {};   // { [surfId]: Float32Array(24) }  — dry-bulb Te per surface (for correct CIBSE mean)
 const _tiMeanBuf = {};   // { [zoneId]: Float32Array(24) }  — ring buffer
@@ -19951,7 +20488,7 @@ function _addAdmittance(s, p, zi, H, Q, bufIdx){
   Q[zi]     += YA * Ti_mean;
 }
 
-function _cibseHourBalance(h,T,Te,I,IDN,IDH,zIds,N,H,Q,surfParams,zMap,GT,inf,rhoA,CpA,eBalance,hIdx,shadowFactors,surfGeomCache,sharedSurfCache,accumWeight){
+function _cibseHourBalance(h,T,Te,I,IDN,IDH,zIds,N,H,Q,surfParams,zMap,GT,inf,rhoA,CpA,eBalance,hIdx,shadowFactors,surfGeomCache,sharedSurfCache,accumWeight,nodosMasa){
   // v3.3: accumWeight escala las acumulaciones de eBalance hechas DENTRO de esta
   // función (gainGlazSol, gainPeople/Light/Equip) — necesario cuando el solver
   // se llama múltiples veces por hora (sub-steps). Por defecto 1.0.
@@ -19968,6 +20505,13 @@ function _cibseHourBalance(h,T,Te,I,IDN,IDH,zIds,N,H,Q,surfParams,zMap,GT,inf,rh
     if(!_tiMeanBuf[zid]){ _tiMeanBuf[zid]=new Float32Array(24).fill(T[zi]); }
     _tiMeanBuf[zid][bufIdx] = T[zi];
   });
+
+  // ── v13.3 · libreta del solar transmitido por cada hueco ─────────
+  // La rellena la rama de acristalamientos del recorrido de superficies y la
+  // consume el reparto al nodo, que va al final de esta función.
+  const _solHueco = (nodosMasa && nodosMasa.lista && nodosMasa.lista.length
+                     && nodosMasa.traz && nodosMasa.traz.ventanas.length) ? new Map() : null;
+  const _solFracDir = _solHueco ? new Map() : null;
 
   surfaces.forEach(s=>{
     const zi=zIds.indexOf(s.zoneId); if(zi<0) return;
@@ -20027,7 +20571,7 @@ function _cibseHourBalance(h,T,Te,I,IDN,IDH,zIds,N,H,Q,surfParams,zMap,GT,inf,rh
       //   no ve la obstrucción del cielo y no tiene reflejada del
       //   terreno; por eso no distinguía una ventana protegida de una
       //   despejada ni una fachada al norte de una al oriente.
-      let I_eff_glaz, I_eff_opaq;
+      let I_eff_glaz, I_eff_opaq, _fracDirHueco = 0;
       const _solCtx = (_solarDetallado && sg) ? contextoSolarHora(h, IDN, IDH) : null;
       if(_solCtx){
         _vfSup(sg, s);
@@ -20039,6 +20583,9 @@ function _cibseHourBalance(h,T,Te,I,IDN,IDH,zIds,N,H,Q,surfParams,zMap,GT,inf,rh
         // Acristalada: ponderada por transmitancia angular relativa.
         I_eff_glaz = ii.dir * tauRelVidrio(ii.cosInc)
                    + (ii.dif + ii.ref) * _TAU_VIDRIO_DIF;
+        // v13.3: proporción del haz directo en lo que transmite el vidrio.
+        _fracDirHueco = I_eff_glaz > 1e-9
+                      ? (ii.dir * tauRelVidrio(ii.cosInc)) / I_eff_glaz : 0;
       } else {
         // Direct: angular, only when surface faces sun (sf>0)
         const I_dir = IDN * sf;
@@ -20108,6 +20655,22 @@ function _cibseHourBalance(h,T,Te,I,IDN,IDH,zIds,N,H,Q,surfParams,zMap,GT,inf,rh
           // Solar gain through glazing: always a gain (source term, independent of Ti)
           // Accumulated here because it's not a conductive flux — correct to use directly
           if(eBalance) eBalance[zi].gainGlazSol += Q_sol_glaz * _w;
+          // v13.3: se anota lo transmitido por ESTE hueco para que, acabado el
+          // recorrido, la parte que cae sobre una partición con masa se
+          // redirija a su nodo y se DESCUENTE del aire. Se anota aquí y no se
+          // recalcula aparte para que el reparto use exactamente la misma
+          // cifra que el balance — incluidas las contraventanas, que ya están
+          // dentro de shgc_eff.
+          if(_solHueco){
+            _solHueco.set(s.id, (_solHueco.get(s.id) || 0) + Q_sol_glaz);
+            // Proporción del haz DIRECTO en lo transmitido por este hueco en
+            // esta hora. Hace falta porque el directo se reparte por geometría
+            // (traza) y la difusa por factores de vista: son dos repartos
+            // distintos y el total de la hora no basta para separarlos.
+            // Sin el camino solar detallado no hay desglose: entonces todo va
+            // por los factores de vista, que es la hipótesis conservadora.
+            _solFracDir.set(s.id, _fracDirHueco);
+          }
         }
 
       } else if(isFloorGround){
@@ -20196,7 +20759,14 @@ function _cibseHourBalance(h,T,Te,I,IDN,IDH,zIds,N,H,Q,surfParams,zMap,GT,inf,rh
       // v7.7: la exclusión de las adiabáticas que había aquí se ha
       // eliminado por la misma razón que en la rama exterior — una
       // superficie adiabática aporta inercia como cualquier otra.
-      _addAdmittance(s, p, zi, H, Q, bufIdx);
+      //
+      // v13.2: si esta partición tiene cadena de nodos, su masa YA está
+      // representada por la cadena. Aplicar además la admitancia contaría
+      // la inercia dos veces — y el resultado saldría plausible, que es el
+      // peor tipo de error. Esta línea es la que lo impide.
+      if(!(nodosMasa && nodosMasa.set.has(s.id))){
+        _addAdmittance(s, p, zi, H, Q, bufIdx);
+      }
     }
   });
 
@@ -20220,6 +20790,11 @@ function _cibseHourBalance(h,T,Te,I,IDN,IDH,zIds,N,H,Q,surfParams,zMap,GT,inf,rh
   if(sharedSurfCache && sharedSurfCache.length>0){
     for(let k=0;k<sharedSurfCache.length;k++){
       const sc = sharedSurfCache[k];
+      // v13.4: si esta partición compartida tiene cadena de nodos, su
+      // conducción Y su inercia las resuelve la cadena. Dejar aquí el
+      // acoplamiento UA estacionario y las dos admitancias contaría el muro
+      // dos veces y además en régimen equivocado.
+      if(nodosMasa && nodosMasa.set && nodosMasa.set.has(sc.id)) continue;
       const ziA = sc.ziA, ziB = sc.ziB;
       const UA  = sc.UA;
       // Conducción acoplada — la magnitud que aparece en la ecuación de A
@@ -20260,6 +20835,123 @@ function _cibseHourBalance(h,T,Te,I,IDN,IDH,zIds,N,H,Q,surfParams,zMap,GT,inf,rh
         }
       }
     }
+  }
+
+  // ══════════════════════════════════════════════════════════════════════
+  //  v13.3 · EL SOL LLEGA A LA MASA (etapa 3)
+  //
+  //  Hasta v13.2 todo el solar transmitido iba al nodo de AIRE de la zona en
+  //  el instante en que cruzaba el vidrio. Por eso una partición con masa no
+  //  podía calentarse por encima del aire, y por eso un muro Trombe no se
+  //  podía simular: le faltaba el mecanismo entero, no precisión.
+  //
+  //  Ahora el trazado interior de v13.1 dice qué fracción de lo que entra por
+  //  cada hueco cae sobre cada superficie. De la parte que cae sobre una
+  //  partición CON NODO:
+  //     · se absorbe α (absortancia del acabado) y el resto vuelve al aire,
+  //       que es el proxy honesto de la reflexión mientras no haya
+  //       interreflexión entre superficies interiores;
+  //     · de lo absorbido en la cara, una fracción fluye hacia dentro del
+  //       muro y otra vuelve al aire por convección. El reparto no se
+  //       inventa: con la superficie sin masa,
+  //            q_hacia_el_nodo = q_abs · Rsi/(Rsi + Δe/2λ) = q_abs · Rsi·gA
+  //       que sale de resolver el balance en la cara.
+  //
+  //       v13.6 — LA FRACCIÓN NO ES UNA PROPIEDAD DEL MATERIAL. Depende de
+  //       Δe, o sea de dónde cae el primer nodo, que es una decisión numérica
+  //       (_CAD_FRAC). Medido con la malla actual: hormigón de 200 mm reparte
+  //       0,92 al muro; ladrillo macizo de 200 mm, 0,85. Y al afinar la malla
+  //       sobre el mismo hormigón: 0,87 con 3 nodos, 0,92 con 5, 0,96 con 10,
+  //       0,99 con 50.
+  //
+  //       Que tienda a 1 no es un defecto, es el límite correcto: el solar
+  //       absorbido ES un flujo de superficie, entra entero en el sólido, y el
+  //       retorno al aire ya lo hace aparte el término convectivo g·(Tz−Ts).
+  //       El reparto es la eliminación exacta del nodo de superficie sin masa
+  //       cuando el primer nodo está media rebanada adentro, no una hipótesis
+  //       física sobre el reparto del calor absorbido.
+  //
+  //       (Los comentarios anteriores daban 0,87 —hormigón con la malla de 3
+  //       nodos de la v13.2— y el manual 0,85 —que es ladrillo, no hormigón:
+  //       se midió sobre otra pared y se escribió mal el material.)
+  //
+  //  Y SE DESCUENTA DEL AIRE lo que se lleva el nodo. Sin eso, la energía
+  //  entraría dos veces: una al aire en la rama de acristalamientos y otra a
+  //  la masa aquí. El total que entra a zona + masa no cambia; solo cambia el
+  //  camino y, con él, CUÁNDO llega.
+  //
+  //  Lo que escapa del modelo por otro hueco se deja en el aire, como hasta
+  //  ahora: esta etapa redirige, no reabre el balance de la envolvente.
+  // ══════════════════════════════════════════════════════════════════════
+  if(_solHueco && _solHueco.size){
+    const tr = nodosMasa.traz;
+    const _cx = contextoSolarHora(h, IDN, IDH);
+    const altQ = _cx ? Math.round(_cx.alt / _TRAZ_QUANT) * _TRAZ_QUANT : 0;
+    const azQ  = _cx ? Math.round(_cx.az  / _TRAZ_QUANT) * _TRAZ_QUANT : 0;
+    for(const c of nodosMasa.lista){ c.qSol0 = 0; c.qSolN = 0; c._qBruto0 = 0; c._qBrutoN = 0; }
+    for(const v of tr.ventanas){
+      const Qt = _solHueco.get(v.s.id) || 0;
+      if(Qt <= 0) continue;
+      // El haz directo y la difusa transmitida se reparten distinto: el
+      // primero por geometría y hora, la segunda por factores de vista.
+      // Aquí solo se conoce el total de la hora, así que se usa la
+      // proporción directa/difusa de la propia hora en el hueco.
+      const fDir = (_cx && _solFracDir.has(v.s.id)) ? _solFracDir.get(v.s.id) : 0;
+      const Qdir = Qt * fDir, Qdif = Qt * (1 - fDir);
+      // v13.4: el sol entra por la cara que da a la zona DEL HUECO. En una
+      // partición compartida las dos caras están en zonas distintas, así que
+      // importa cuál: un muro entre dos locales se calienta por el lado que
+      // recibe el sol, no por el otro.
+      const ziHueco = zIds.indexOf(v.s.zoneId);
+      const dep = (c, W) => {
+        if(c.ziN >= 0 && c.ziN === ziHueco && c.zi0 !== ziHueco) c._qBrutoN += W;
+        else c._qBruto0 += W;
+      };
+      if(Qdir > 0){
+        const rep = trazadoInteriorReparto(tr, v, altQ, azQ);
+        for(const [sid, frac] of rep.lista){
+          const c = nodosMasa.porSup.get(sid);
+          if(c) dep(c, Qdir * frac);
+        }
+      }
+      if(Qdif > 0){
+        v.vf.forEach((frac, sid) => {
+          const c = nodosMasa.porSup.get(sid);
+          if(c) dep(c, Qdif * frac);
+        });
+      }
+    }
+    // Absorción en la cara y reparto entre el muro y el aire.
+    for(const c of nodosMasa.lista){
+      for(const cara of [0, 1]){
+        const bruto = cara === 0 ? c._qBruto0 : c._qBrutoN;
+        if(!(bruto > 0)) continue;
+        const ziCara = cara === 0 ? c.zi0 : c.ziN;
+        if(ziCara < 0) continue;
+        const alNodo = bruto * c.alfa * c.fracNodo;
+        if(cara === 0) c.qSol0 = alNodo; else c.qSolN = alNodo;
+        // Se descuenta del aire SOLO lo que se lleva el muro. Lo reflejado y
+        // la parte convectiva de lo absorbido ya estaban contadas en la rama
+        // de acristalamientos y siguen donde estaban.
+        Q[ziCara] -= alNodo;
+        if(eBalance && eBalance[ziCara]){
+          eBalance[ziCara].gainMasaSol = (eBalance[ziCara].gainMasaSol || 0) + alNodo * _w;
+        }
+      }
+    }
+  }
+
+  // ── v13.2/13.3 · nodos de masa de las particiones internas ────────
+  // Va AL FINAL porque necesita el aporte solar de esta hora, que se calcula
+  // justo arriba. Cierra además el paso anterior con la T de zona que entró
+  // en esta llamada. Solo actúa si quien llama pasa las cadenas: el análisis
+  // por período usa esta función únicamente por sus efectos sobre eBalance,
+  // no resuelve nada, y haría avanzar el estado de los nodos sin que el
+  // tiempo avance.
+  if(nodosMasa){
+    nodosMasa.eB = eBalance || null;
+    nodosMasa.w  = _w;
+    acoplarNodosMasa(T, H, Q, nodosMasa);
   }
 
   // ── Ventilation & Infiltration (CIBSE Guide A 2015 §5.6) ──────────────
@@ -20384,6 +21076,23 @@ async function simular(){
   }
   if(surfaces.length===0){log('Sin superficies.','err');return;}
   if(zones.length===0){log('Sin zonas.','err');return;}
+
+  // ── v13.6 · NO SE SIMULA CON REFERENCIAS DE MATERIAL ROTAS ───────────
+  // Simular con una capa sin resolver produciría un resultado con la física
+  // del centinela, que es hormigón. Saldría plausible y sería falso. Antes
+  // que un número inventado, ninguno.
+  {
+    const _sinRes = superficiesConMaterialNoResuelto();
+    if(_sinRes.length){
+      log('✖ No se simula: ' + _textoMaterialesNoResueltos(_sinRes), 'err');
+      log('Asigne un material a esas capas en el panel de propiedades, o cargue '
+        + 'el proyecto que traía su catálogo. Las superficies afectadas se ven '
+        + 'en magenta en el modelo.', 'err');
+      showBTab('bSim');
+      return;
+    }
+  }
+  _reiniciarTopes();   // v13.6 — los topes se cuentan por corrida
 
   cancelSim=false;
   document.getElementById('simProg').classList.remove('h');
@@ -20612,15 +21321,34 @@ async function simular(){
       log('⚠ No se detectaron superficies exteriores en zonas térmicas. ' +
           'Revisa que cada superficie tenga "Exterior" activo en sus propiedades.', 'warn');
     } else {
-      const wC  = extTS.filter(s=>(s.tag||autoTag(s))==='muro').length;
-      const rC  = extTS.filter(s=>(s.tag||autoTag(s))==='cubierta').length;
-      const gC  = extTS.filter(s=>(s.tag||autoTag(s))==='ventana').length;
-      const skC = extTS.filter(s=>(s.tag||autoTag(s))==='claraboya').length;
-      const fC  = extTS.filter(s=>(s.tag||autoTag(s))==='piso').length;
-      const adC = extTS.filter(s=>(s.tag||autoTag(s))==='adiabática').length;
+      // ── v13.6 · EL DESGLOSE SE CUENTA SOLO ──────────────────────────
+      // Antes enumeraba una lista escrita a mano —muro, cubierta, ventana,
+      // claraboya, piso— pero el área total sumaba TODAS las superficies
+      // exteriores. Las losas y las puertas aportaban área sin aparecer en
+      // ninguna categoría: en CALLONJE eran 115,9 m² de los 467,5 que no se
+      // veían en ningún sitio del resumen, y justo los que más pesaban en el
+      // balance. Ahora las categorías salen de contar lo que hay, así que la
+      // suma del desglose es el área total por construcción y una etiqueta
+      // nueva aparece sola.
+      const _PLURAL = {muro:'muros', cubierta:'cubiertas', ventana:'ventanas',
+        claraboya:'claraboyas', piso:'pisos', losa:'losas (entrepiso)',
+        puerta:'puertas', 'adiabática':'adiabáticas'};
+      const _porTag = new Map();
+      extTS.forEach(sf => {
+        const t = sf.tag || autoTag(sf);
+        const e = _porTag.get(t) || { n:0, a:0 };
+        e.n++; e.a += sf.area;
+        _porTag.set(t, e);
+      });
+      const adC = (_porTag.get('adiabática') || {n:0}).n;
       if(adC>0) log(`ℹ ${adC} superficie(s) adiabática(s) excluidas del balance térmico.`,'info');
-      log('Superf. exteriores en zonas T: ' + wC + ' muros · ' + rC + ' cubiertas · ' +
-          gC + ' ventanas · ' + (skC?skC+' claraboyas · ':'') + fC + ' pisos · área total ' + extTA.toFixed(1) + ' m²', 'ok');
+      // Por área descendente, que es el orden en que pesan en el balance.
+      const _partes = Array.from(_porTag.entries())
+        .sort((x,y) => y[1].a - x[1].a)
+        .map(([t,e]) => `${e.n} ${_PLURAL[t] || t} (${e.a.toFixed(1)} m²)`);
+      log('Superf. exteriores en zonas T: ' + _partes.join(' · ')
+          + ' · área total ' + extTA.toFixed(1) + ' m²', 'ok');
+      _avisarTopes();   // v13.6 — si algún tope actuó, aquí se dice
     }
   }
 
@@ -20641,6 +21369,42 @@ async function simular(){
   // Initialize temperatures from EPW at start hour
   let T=Array(N).fill(epwT[simH0]||18);
   results=zIds.map(()=>[]);
+
+  // ── v13.2 · cadenas de nodos de las particiones internas ───────────
+  // Se construyen una vez por simulación: la matriz tridiagonal depende de
+  // la geometría y del paso temporal, ninguno de los dos cambia durante la
+  // corrida. El estado arranca a la temperatura inicial de la zona.
+  _nodosMasa = prepararNodosMasa(zIds, dt, epwT[simH0] || 18);
+  _masaResults = {};
+  _nodosMasa.lista.forEach(c => { _masaResults[c.sid] = { nombre:c.nombre, zi:c.zi, cara:[], centro:[] }; });
+  window._masaResults = _masaResults;
+  // v13.3 · el trazado interior que alimenta de sol a los nodos. Es la MISMA
+  // función que usa el análisis de radiación: sensores, BVH, factores de
+  // vista y caché por dirección solar. Solo se arma si hay nodos que servir.
+  if(_nodosMasa.lista.length){
+    const _tz = new Set(zIds);
+    _nodosMasa.traz = prepararTrazadoInterior(
+      surfaces.filter(x => x.exterior && x.mesh && x.mesh.geometry && surfGeomCache.has(x.id)),
+      surfGeomCache, _tz);
+    if(_nodosMasa.traz.ventanas.length){
+      const nS = _nodosMasa.traz.ventanas.reduce((a,v)=>a+v.pts.length, 0);
+      log(`Sol a la masa: ${_nodosMasa.traz.ventanas.length} hueco(s) trazados hacia `
+        + `el interior con ${nS} sensores.`, 'ok');
+    } else {
+      log('Sol a la masa: sin huecos trazables — las particiones con nodo '
+        + 'solo intercambiarán por convección.', 'warn');
+    }
+  }
+  if(_nodosMasa.lista.length){
+    const nNodos = _nodosMasa.lista.reduce((a,c)=>a+c.n, 0);
+    const Ctot   = _nodosMasa.lista.reduce((a,c)=>a+c.Ctot, 0);
+    log(`Masa de particiones internas: ${_nodosMasa.lista.length} partición(es) `
+      + `con nodo propio, ${nNodos} nodo(s) en total, `
+      + `${(Ctot/3.6e6).toFixed(1)} kWh/K de capacidad.`, 'ok');
+  } else if(_NODOS_MASA){
+    log('Sin particiones internas con masa: el modelo no tiene superficies '
+      + 'interiores propias de zona (las compartidas van por otro camino).', 'ok');
+  }
   // ─── MRT (Mean Radiant Temperature) por zona y por hora (v2.6) ───
   // Se calcula a partir de T_surf,interior de cada superficie de envolvente,
   // ponderada por área. T_surf se deriva del flujo conductivo del paso anterior:
@@ -20678,9 +21442,9 @@ async function simular(){
   });
 
   const eBalance=zIds.map(()=>({
-    gainGlaz:0, gainGlazSol:0, gainWalls:0, gainRoof:0, gainFloor:0,
+    gainGlaz:0, gainGlazSol:0, gainWalls:0, gainRoof:0, gainFloor:0, gainSlab:0,
     gainPeople:0, gainLighting:0, gainEquip:0, gainInfil:0, gainVent:0,
-    lossGlaz:0,              lossWalls:0, lossRoof:0, lossFloor:0, lossInfil:0, lossVent:0,
+    lossGlaz:0,              lossWalls:0, lossRoof:0, lossFloor:0, lossSlab:0, lossInfil:0, lossVent:0,
     // Solar gains on opaque surfaces (embedded in Te_sol, tracked separately for reporting)
     gainWallsSol:0, gainRoofSol:0,
     // FASE 3 · Intercambio interzonal a través de superficies compartidas
@@ -20746,6 +21510,16 @@ async function simular(){
   Object.keys(_solAirBuf).forEach(k=>delete _solAirBuf[k]);
   Object.keys(_teMeanBuf).forEach(k=>delete _teMeanBuf[k]);
   Object.keys(_tiMeanBuf).forEach(k=>delete _tiMeanBuf[k]);
+  // v13.2: el estado de los nodos de masa se rearma en cada corrida junto
+  // con los buffers, por el mismo motivo: datos de una simulación anterior
+  // falsearían el arranque.
+  if(_nodosMasa && _nodosMasa.lista){
+    const _T0 = epwT[simH0] || 18;
+    _nodosMasa.lista.forEach(c => {
+      c.T.fill(_T0); c.P = null; c.Eacum = 0; c.Esol = 0; c.qSol0 = 0; c.qSolN = 0;
+      c.U0 = c.Cdt.reduce((a,v) => a + v, 0) * _nodosMasa.dt * _T0;
+    });
+  }
 
   // ── Phase 2: Spin-up adaptativo tipo EnergyPlus (v3.3) ─────────────
   //
@@ -20828,7 +21602,7 @@ async function simular(){
         const I   = IDN+IDH;
         const Hs=Array.from({length:N},()=>Array(N).fill(0));
         const Qs=Array(N).fill(0);
-        _cibseHourBalance(sh,T,Te,I,IDN,IDH,zIds,N,Hs,Qs,surfParams,zMap,GT,inf,rhoA,CpA,null,sh,shadowFactors,surfGeomCache,sharedSurfCache);
+        _cibseHourBalance(sh,T,Te,I,IDN,IDH,zIds,N,Hs,Qs,surfParams,zMap,GT,inf,rhoA,CpA,null,sh,shadowFactors,surfGeomCache,sharedSurfCache,undefined,_nodosMasa);
         const A2=Array.from({length:N},(_,i)=>Array.from({length:N},(_,j)=>(i===j?zMap[zIds[i]].C:0)-dt*Hs[i][j]));
         const b2=T.map((t,i)=>zMap[zIds[i]].C*t+dt*Qs[i]);
         T=gauss(A2,b2).map((t,i)=>isNaN(t)||!isFinite(t)?Te:Math.max(-30,Math.min(80,t)));
@@ -21030,8 +21804,26 @@ async function simular(){
             if(Q_cond>0) eBalance[zi].gainGlaz  += Q_cond;
             else         eBalance[zi].lossGlaz  -= Q_cond;
           } else if(sg.isFloor){
-            if(Q_cond>0) eBalance[zi].gainFloor += Q_cond;
-            else         eBalance[zi].lossFloor -= Q_cond;
+            // ── v13.5 · TERRENO Y ENTREPISO SON PARTIDAS DISTINTAS ──────────
+            // Toda superficie horizontal hacia abajo caía en la misma partida
+            // del balance, rotulada «Terreno». Una losa de entrepiso aparecía
+            // entonces como pérdida o ganancia «contra el suelo» aunque no
+            // toque el suelo: confuso y, leído literalmente, falso.
+            //
+            // La FÍSICA ya era correcta desde v11.7 —esPisoEnTerreno() es el
+            // criterio único y una losa intercambia con el aire exterior, no
+            // con el terreno—; lo que faltaba era que el informe lo dijera.
+            // Se usa la misma función, no la etiqueta, para que la casilla de
+            // «contacto con terreno» del panel de propiedades siga mandando:
+            // un piso elevado sobre un vacío cuenta como entrepiso, y una losa
+            // que el usuario marca apoyada cuenta como terreno.
+            if(esPisoEnTerreno(s)){
+              if(Q_cond>0) eBalance[zi].gainFloor += Q_cond;
+              else         eBalance[zi].lossFloor -= Q_cond;
+            } else {
+              if(Q_cond>0) eBalance[zi].gainSlab  += Q_cond;
+              else         eBalance[zi].lossSlab  -= Q_cond;
+            }
           } else if(sg.isRoof){
             if(Q_cond>0) eBalance[zi].gainRoof  += Q_cond;
             else         eBalance[zi].lossRoof  -= Q_cond;
@@ -21078,7 +21870,7 @@ async function simular(){
       // v3.3: accumWeight=1/STEPS para que las acumulaciones internas del solver
       // (Q_sol_glaz, Q_people, Q_light, Q_equip) se promedien correctamente sobre
       // los sub-pasos. Sin esto, con STEPS=3 las ganancias se reportarían 3× lo real.
-      _cibseHourBalance(hr,T,Te,I,IDN,IDH,zIds,N,Hm,Qm,surfParams,zMap,GT,inf,rhoA,CpA,eBalance,hr,shadowFactors,surfGeomCache,sharedSurfCache, 1/STEPS);
+      _cibseHourBalance(hr,T,Te,I,IDN,IDH,zIds,N,Hm,Qm,surfParams,zMap,GT,inf,rhoA,CpA,eBalance,hr,shadowFactors,surfGeomCache,sharedSurfCache, 1/STEPS, _nodosMasa);
 
       const A=Array.from({length:N},(_,i)=>Array.from({length:N},(_,j)=>(i===j?zMap[zIds[i]].C:0)-dt*Hm[i][j]));
       const b=T.map((t,i)=>zMap[zIds[i]].C*t+dt*Qm[i]);
@@ -21089,6 +21881,20 @@ async function simular(){
     }
     // Store mean T across sub-steps as the hourly result
     for(let i=0;i<N;i++) results[i].push(T_step_sum[i]/STEPS);
+
+    // ── v13.3 · temperatura horaria de las particiones con masa ────────
+    // Se guarda la de la CARA expuesta (nodo 0) y la del centro del muro.
+    // Es lo que uno quiere ver de un muro Trombe: cuánto se calienta la cara
+    // por encima del aire y con cuántas horas de retardo llega al interior.
+    if(_nodosMasa && _nodosMasa.lista.length){
+      for(const c of _nodosMasa.lista){
+        const rec = _masaResults[c.sid];
+        if(rec){
+          rec.cara.push(c.T[0]);
+          rec.centro.push(c.T[Math.floor(c.n/2)]);
+        }
+      }
+    }
 
     // ─── Calcular MRT por zona en esta hora ───────────────────────────
     // Usa la pre-clasificación mrtZoneSurfs (computada UNA vez antes del
@@ -21200,7 +22006,7 @@ async function simular(){
       const kwh = v => (v/1000).toFixed(1);
       log('──── Balance energético (Zona 1 T) ────','ok');
       log(`Ganancias: Equipos=${kwh(eb.gainEquip)} Ilum=${kwh(eb.gainLighting)} Personas=${kwh(eb.gainPeople)} Vidrio=${kwh(eb.gainGlazSol+eb.gainGlaz)} Muros=${kwh(eb.gainWalls)} Cubierta=${kwh(eb.gainRoof)} Piso=${kwh(eb.gainFloor)} kWh`,'ok');
-      log(`Pérdidas:  Muros=${kwh(eb.lossWalls)} Cubierta=${kwh(eb.lossRoof)} Vidrio=${kwh(eb.lossGlaz)} Piso=${kwh(eb.lossFloor)} Vent=${kwh(eb.lossVent+eb.gainVent)} Infil=${kwh(eb.lossInfil+eb.gainInfil)} kWh`,'ok');
+      log(`Pérdidas:  Muros=${kwh(eb.lossWalls)} Cubierta=${kwh(eb.lossRoof)} Vidrio=${kwh(eb.lossGlaz)} Terreno=${kwh(eb.lossFloor)} Entrepiso=${kwh(eb.lossSlab||0)} Vent=${kwh(eb.lossVent+eb.gainVent)} Infil=${kwh(eb.lossInfil+eb.gainInfil)} kWh`,'ok');
 
       // ── ΔT medio interior vs exterior ──────────────────────────────
       if(results[0] && results[0].length > 0){
@@ -21538,9 +22344,9 @@ function _computeSeasonBalance(periodHours, thermalZones){
 
   // Inicializar balance vacío
   const eBalance = zIds.map(() => ({
-    gainGlaz:0, gainGlazSol:0, gainWalls:0, gainRoof:0, gainFloor:0,
+    gainGlaz:0, gainGlazSol:0, gainWalls:0, gainRoof:0, gainFloor:0, gainSlab:0,
     gainPeople:0, gainLighting:0, gainEquip:0, gainInfil:0, gainVent:0,
-    lossGlaz:0, lossWalls:0, lossRoof:0, lossFloor:0, lossInfil:0, lossVent:0,
+    lossGlaz:0, lossWalls:0, lossRoof:0, lossFloor:0, lossSlab:0, lossInfil:0, lossVent:0,
     gainWallsSol:0, gainRoofSol:0
   }));
 
@@ -21605,7 +22411,11 @@ function _computeSeasonBalance(periodHours, thermalZones){
       const tag = sg.tag;
       if(tag === 'muro'){ if(dQ>0) eBalance[zi].gainWalls += dQ; else eBalance[zi].lossWalls -= dQ; }
       else if(tag === 'cubierta'){ if(dQ>0) eBalance[zi].gainRoof += dQ; else eBalance[zi].lossRoof -= dQ; }
-      else if(tag === 'piso' || tag === 'losa'){ if(dQ>0) eBalance[zi].gainFloor += dQ; else eBalance[zi].lossFloor -= dQ; }
+      else if(tag === 'piso' || tag === 'losa'){
+        // v13.5: terreno solo si de verdad toca el terreno (ver esPisoEnTerreno).
+        if(esPisoEnTerreno(s)){ if(dQ>0) eBalance[zi].gainFloor += dQ; else eBalance[zi].lossFloor -= dQ; }
+        else                  { if(dQ>0) eBalance[zi].gainSlab  += dQ; else eBalance[zi].lossSlab  -= dQ; }
+      }
       else if(sg.isGlaz){ if(dQ>0) eBalance[zi].gainGlaz += dQ; else eBalance[zi].lossGlaz -= dQ; }
     });
 
@@ -21675,18 +22485,18 @@ function renderSeasonResults(){
   });
 
   // ── Balance térmico agregado ──
-  const tot = {gainGlaz:0,gainGlazSol:0,gainWalls:0,gainRoof:0,gainFloor:0,
+  const tot = {gainGlaz:0,gainGlazSol:0,gainWalls:0,gainRoof:0,gainFloor:0,gainSlab:0,
     gainPeople:0,gainLighting:0,gainEquip:0,gainInfil:0,gainVent:0,
-    lossGlaz:0,lossWalls:0,lossRoof:0,lossFloor:0,lossInfil:0,lossVent:0,
+    lossGlaz:0,lossWalls:0,lossRoof:0,lossFloor:0,lossSlab:0,lossInfil:0,lossVent:0,
     gainWallsSol:0,gainRoofSol:0};
   snap.eBal.forEach(z => Object.keys(tot).forEach(k => tot[k] += z[k] || 0));
 
   // Combinar componentes: muros = gainWalls + gainWallsSol (solar absorbido)
   const sumGains = tot.gainEquip + tot.gainLighting + tot.gainPeople +
                    tot.gainInfil + tot.gainVent + tot.gainGlaz + tot.gainGlazSol +
-                   tot.gainWalls + tot.gainWallsSol + tot.gainRoof + tot.gainRoofSol + tot.gainFloor;
+                   tot.gainWalls + tot.gainWallsSol + tot.gainRoof + tot.gainRoofSol + tot.gainFloor + tot.gainSlab;
   const sumLosses = tot.lossInfil + tot.lossVent + tot.lossGlaz +
-                    tot.lossWalls + tot.lossRoof + tot.lossFloor;
+                    tot.lossWalls + tot.lossRoof + tot.lossFloor + tot.lossSlab;
   const netBalance = sumGains - sumLosses;
 
   let html = '';
@@ -21735,7 +22545,8 @@ function renderSeasonResults(){
         ['Acristalamiento (cond.)', tot.gainGlaz, '#80c0d0'],
         ['Muros (cond.+solar)', tot.gainWalls + tot.gainWallsSol, '#e06060'],
         ['Cubierta (cond.+solar)', tot.gainRoof + tot.gainRoofSol, '#c050c0'],
-        ['Piso/Terreno', tot.gainFloor, '#50a060'],
+        ['Piso en terreno', tot.gainFloor, '#50a060'],
+        ['Entrepisos', tot.gainSlab, '#a58b6f'],
         ['Ventilación', tot.gainVent, '#5096b0'],
         ['Infiltración', tot.gainInfil, '#60b070']
       ], sumGains)}
@@ -21746,7 +22557,8 @@ function renderSeasonResults(){
         ['Acristalamiento', tot.lossGlaz, '#80c0d0'],
         ['Muros', tot.lossWalls, '#e06060'],
         ['Cubierta', tot.lossRoof, '#c050c0'],
-        ['Piso/Terreno', tot.lossFloor, '#50a060'],
+        ['Piso en terreno', tot.lossFloor, '#50a060'],
+        ['Entrepisos', tot.lossSlab, '#a58b6f'],
         ['Ventilación', tot.lossVent, '#5096b0'],
         ['Infiltración', tot.lossInfil, '#60b070']
       ], sumLosses)}
@@ -24913,7 +25725,8 @@ function _zonaPartidas(z){
     'Acristalamientos': (z.gainGlaz||0)+(z.gainGlazSol||0)+(z.gainWindows||0)+(z.gainSolarDir||0),
     'Muros':            (z.gainWalls||0)+(z.gainWallsSol||0),
     'Cubierta':         (z.gainRoof||0)+(z.gainRoofSol||0),
-    'Piso / terreno':   (z.gainFloor||0),
+    'Piso en terreno':  (z.gainFloor||0),
+    'Entrepisos':       (z.gainSlab||0),
     'Interzonal':       (z.gainShared||0),
     'Internas':         (z.gainPeople||0)+(z.gainLighting||0)+(z.gainEquip||0),
     'Aire':             (z.gainInfil||0)+(z.gainVent||0)
@@ -24922,7 +25735,8 @@ function _zonaPartidas(z){
     'Acristalamientos': (z.lossGlaz||0)+(z.lossWindows||0),
     'Muros':            (z.lossWalls||0),
     'Cubierta':         (z.lossRoof||0),
-    'Piso / terreno':   (z.lossFloor||0),
+    'Piso en terreno':  (z.lossFloor||0),
+    'Entrepisos':       (z.lossSlab||0),
     'Interzonal':       (z.lossShared||0),
     'Internas':         0,
     'Aire':             (z.lossInfil||0)+(z.lossVent||0)
@@ -25646,7 +26460,7 @@ function _informePorZona(eB, eZ, kwh){
       <td style="padding:2px 8px;font-size:.62rem;color:#223;font-weight:600;white-space:nowrap">
         <span style="display:inline-block;width:9px;height:9px;background:${z?z.color:'#889'};border-radius:2px;margin-right:5px;vertical-align:middle"></span>${nombre}
       </td>
-      ${['Acristalamientos','Muros','Cubierta','Piso / terreno','Interzonal','Internas','Aire']
+      ${['Acristalamientos','Muros','Cubierta','Piso en terreno','Entrepisos','Interzonal','Internas','Aire']
         .map(k=>cel(g[k]-p[k])).join('')}
       <td style="padding:2px 8px;text-align:right;font-family:monospace;font-weight:700;font-size:.62rem;color:${neto>=0?'#c04010':'#2060c0'}">${kwh(neto)}</td>
       <td style="padding:2px 8px;text-align:right;font-family:monospace;font-size:.58rem;color:#667">${int!==null?int.toFixed(1):'—'}</td>
@@ -25691,9 +26505,9 @@ function generarInforme(){
 
   // Merge all zones into totals
   const tot={
-    gainGlaz:0,gainGlazSol:0,gainWalls:0,gainRoof:0,gainFloor:0,
+    gainGlaz:0,gainGlazSol:0,gainWalls:0,gainRoof:0,gainFloor:0,gainSlab:0,
     gainPeople:0,gainLighting:0,gainEquip:0,gainInfil:0,gainVent:0,
-    lossGlaz:0,lossWalls:0,lossRoof:0,lossFloor:0,lossInfil:0,lossVent:0,
+    lossGlaz:0,lossWalls:0,lossRoof:0,lossFloor:0,lossSlab:0,lossInfil:0,lossVent:0,
     gainWallsSol:0, gainRoofSol:0,
     // FASE 3 · Interzonal
     gainShared:0, lossShared:0,
@@ -25768,6 +26582,8 @@ function generarInforme(){
     {label:'Ventilación',      gain: tot.gainVent||0,     loss: tot.lossVent||0,    color:'#1abc9c'},
     {label:'Infiltración',     gain: tot.gainInfil||0,    loss: tot.lossInfil||0,   color:'#2ecc71'},
     {label:'Terreno',          gain: tot.gainFloor||0,    loss: tot.lossFloor||0,   color:'#27ae60'},
+    // v13.5 · losas que NO tocan el terreno: entrepisos y pisos elevados.
+    {label:'Entrepisos',       gain: tot.gainSlab||0,     loss: tot.lossSlab||0,    color:'#a58b6f'},
     // FASE 3 · intercambio entre zonas a través de superficies compartidas
     {label:'Interzonal ↔',     gain: tot.gainShared||0,   loss: tot.lossShared||0,  color:'#a06ed6'},
   ];
@@ -25788,6 +26604,7 @@ function generarInforme(){
     {label:'Cubierta',                       val: roof_gain,          alwaysShow: true},
     {label:'↳ incl. solar absorbido cubierta', val: roof_sol_gain,    sub: true, alwaysShow: false},
     {label:'Terreno',                        val: tot.gainFloor},
+    {label:'Entrepisos',                     val: tot.gainSlab||0},
     {label:'Interzonal ↔',                   val: tot.gainShared||0},
   ].filter(x=>x.alwaysShow || x.val>0.1);
   const gTotal=gains.filter(x=>!x.sub).reduce((a,x)=>a+x.val,0);
@@ -25799,6 +26616,7 @@ function generarInforme(){
     {label:'Muros exteriores',      val: muro_loss,   alwaysShow: true},
     {label:'Cubierta',              val: roof_loss,   alwaysShow: true},
     {label:'Terreno',               val: tot.lossFloor},
+    {label:'Entrepisos',            val: tot.lossSlab||0},
     {label:'Interzonal ↔',          val: tot.lossShared||0},
   ].filter(x=>x.alwaysShow || x.val>0.1);
   const lTotal=losses.reduce((a,x)=>a+x.val,0);
@@ -25900,13 +26718,13 @@ function generarInforme(){
     const Tmin=safeMin(results[i]).toFixed(1);
     const Tmax=safeMax(results[i]).toFixed(1);
     const _g = f => (eb[f]||0);
-    const gTot=((_g('gainGlaz')+_g('gainGlazSol')+_g('gainWalls')+_g('gainRoof')+_g('gainFloor')
+    const gTot=((_g('gainGlaz')+_g('gainGlazSol')+_g('gainWalls')+_g('gainRoof')+_g('gainFloor')+_g('gainSlab')
               +_g('gainPeople')+_g('gainLighting')+_g('gainEquip')+_g('gainInfil')+_g('gainVent')
               +_g('gainShared')   // FASE 3 — flujo interzonal entrante
               // gainWallsSol and gainRoofSol are sub-components of gainWalls/gainRoof — do NOT add
               // legacy fields
               +_g('gainWindows')+_g('gainSolarDir'))/1000).toFixed(1);
-    const lTot=((_g('lossGlaz')+_g('lossWalls')+_g('lossRoof')+_g('lossFloor')
+    const lTot=((_g('lossGlaz')+_g('lossWalls')+_g('lossRoof')+_g('lossFloor')+_g('lossSlab')
               +_g('lossInfil')+_g('lossVent')
               +_g('lossShared')   // FASE 3 — flujo interzonal saliente
               // legacy
@@ -26022,7 +26840,7 @@ function generarInforme(){
               color:({'Equipos':'#ED980A','Iluminación':'#F8C10E','Personas':'#81574E',
                 'Ventilación':'#1abc9c','Infiltración':'#2ecc71',
                 'Acristalamientos':'#43EEEE','Muros exteriores':'#EE1D0A',
-                'Cubierta':'#C043EE','Terreno':'#27ae60'})[x.label]||'#8899cc'
+                'Cubierta':'#C043EE','Terreno':'#27ae60','Entrepisos':'#a58b6f'})[x.label]||'#8899cc'
             })), gTotal, 180)}
             <div style="font-size:.52rem;color:#c04020;font-weight:600;margin-top:4px;text-align:center">Ganancias brutas</div>
           </div>
@@ -26032,7 +26850,7 @@ function generarInforme(){
             color:({'Equipos':'#ED980A','Iluminación':'#F8C10E','Personas':'#81574E',
               'Ventilación':'#1abc9c','Infiltración':'#2ecc71',
               'Acristalamientos':'#43EEEE','Muros exteriores':'#EE1D0A',
-              'Cubierta':'#C043EE','Terreno':'#27ae60'})[x.label]||'#8899cc'
+              'Cubierta':'#C043EE','Terreno':'#27ae60','Entrepisos':'#a58b6f'})[x.label]||'#8899cc'
           })), gTotal, 210)}
           </div>
         </div>
@@ -26043,7 +26861,7 @@ function generarInforme(){
               val:x.val, label:x.label,
               color:({'Ventilación':'#16a085','Infiltración':'#27ae60',
                 'Acristalamiento':'#43EEEE','Muros exteriores':'#EE1D0A',
-                'Cubierta':'#C043EE','Terreno':'#1e8449'})[x.label]||'#6688bb'
+                'Cubierta':'#C043EE','Terreno':'#1e8449','Entrepisos':'#8a7152'})[x.label]||'#6688bb'
             })), lTotal, 180)}
             <div style="font-size:.52rem;color:#2060c0;font-weight:600;margin-top:4px;text-align:center">Pérdidas brutas</div>
           </div>
@@ -26052,7 +26870,7 @@ function generarInforme(){
             val:x.val, label:x.label,
             color:({'Ventilación':'#16a085','Infiltración':'#27ae60',
               'Acristalamiento':'#43EEEE','Muros exteriores':'#EE1D0A',
-              'Cubierta':'#C043EE','Terreno':'#1e8449'})[x.label]||'#6688bb'
+              'Cubierta':'#C043EE','Terreno':'#1e8449','Entrepisos':'#8a7152'})[x.label]||'#6688bb'
           })), lTotal, 210)}
           </div>
         </div>
@@ -26185,7 +27003,7 @@ function generarInforme(){
             'Equipos':'#ED980A','Iluminación':'#F8C10E','Personas':'#81574E',
             'Ventilación':'#1abc9c','Infiltración':'#2ecc71',
             'Acristalamientos':'#43EEEE','Muros exteriores':'#EE1D0A',
-            'Cubierta':'#C043EE','Terreno':'#27ae60'
+            'Cubierta':'#C043EE','Terreno':'#27ae60','Entrepisos':'#a58b6f'
           };
           const col = GAIN_COLORS[x.label] || '#8899cc';
           if(x.sub) return `<tr style="border-bottom:1px solid #f0f0e8;background:#fffce8">
@@ -26211,7 +27029,7 @@ function generarInforme(){
           const LOSS_COLORS = {
             'Ventilación':'#16a085','Infiltración':'#27ae60',
             'Acristalamiento':'#43EEEE','Muros exteriores':'#EE1D0A',
-            'Cubierta':'#C043EE','Terreno':'#1e8449'
+            'Cubierta':'#C043EE','Terreno':'#1e8449','Entrepisos':'#8a7152'
           };
           const col = LOSS_COLORS[x.label] || '#6688bb';
           return `<tr style="border-bottom:1px solid #eef0f8">
@@ -26895,6 +27713,79 @@ function _cargarProyectoData(proj){
       s.partition = null;
     }
   });
+
+  // ─── v13.5 · saneado del indicador de contacto con el terreno ─────────
+  // Versiones anteriores a la v11.7 escribían `groundContact` en TODAS las
+  // superficies del proyecto —muros, puertas, ventanas, cubiertas, incluso
+  // las adiabáticas— y siempre con valor `true`. En esas superficies el dato
+  // no significa nada, pero en las horizontales hacia abajo sí: la función
+  // esPisoEnTerreno() lo toma como decisión explícita del usuario y manda
+  // sobre la etiqueta. Resultado: en un archivo antiguo, CUALQUIER losa de
+  // entrepiso quedaba acoplada al terreno, y aparecía en el balance como
+  // pérdida «contra el suelo» aunque no toque el suelo.
+  //
+  // Criterio para distinguir residuo de decisión: si el archivo trae el
+  // indicador en alguna superficie que NO puede tener contacto con el
+  // terreno, quien lo escribió no estaba aplicando la regla, y entonces
+  // ninguno de sus valores es una decisión. Se descartan todos y vuelve a
+  // mandar la etiqueta —«Piso» toca el terreno, «Losa» no—, que es lo que
+  // significan los rótulos del panel. Los archivos guardados por v11.7 o
+  // posterior solo llevan el indicador donde tiene sentido, así que no les
+  // afecta.
+  (function(){
+    const conFlag = surfaces.filter(s => s.groundContact !== undefined);
+    if(!conFlag.length) return;
+    const sinSentido = conFlag.filter(s => !admiteContactoTerreno(s));
+    if(!sinSentido.length) return;          // archivo coherente: no se toca
+    // Qué superficies horizontales cambian de criterio al soltar el indicador.
+    const cambian = surfaces.filter(s =>
+      admiteContactoTerreno(s) && s.groundContact === true &&
+      (s.tag || autoTag(s)) !== 'piso');
+    surfaces.forEach(s => { delete s.groundContact; });
+    log(`Archivo anterior a v11.7: traía el indicador de contacto con el terreno en `
+      + `${conFlag.length} superficie(s), ${sinSentido.length} de ellas donde no significa `
+      + `nada (muros, ventanas, cubiertas). Se descarta y vuelve a mandar la etiqueta.`, 'warn');
+    if(cambian.length){
+      log(`⚠ ${cambian.length} superficie(s) etiquetada(s) «Losa (entrepiso)» dejan de acoplarse `
+        + `al terreno: ${cambian.slice(0,4).map(s=>s.name||s.id).join(', ')}`
+        + `${cambian.length>4 ? ' y '+(cambian.length-4)+' más' : ''}. `
+        + `Si alguna sí apoya sobre el terreno, cámbiele la etiqueta a «Piso» o marque la `
+        + `casilla de contacto con terreno en el panel de propiedades.`, 'warn');
+    }
+  })();
+
+  // ── v13.6 · DIAGNÓSTICO DE REFERENCIAS DE MATERIAL ──────────────────
+  // Se avisa al cargar, no solo al simular: el usuario tiene que poder
+  // arreglarlo antes de montar el análisis, no al final.
+  (function(){
+    const sinRes = superficiesConMaterialNoResuelto();
+    if(!sinRes.length) return;
+    log('⚠ ' + _textoMaterialesNoResueltos(sinRes)
+      + ' Se ven en magenta y la simulación está bloqueada hasta asignarles '
+      + 'material.', 'warn');
+  })();
+
+  // ── v13.6 · UN PISO EN TERRENO CLASIFICADO COMO INTERIOR NO INTERCAMBIA ──
+  // BioSim tiene dos interruptores para un mismo concepto, y conviene decirlo:
+  //   · `exterior` decide si se ejecuta la física de terreno (ISO 13370) y si
+  //     la superficie entra en el balance térmico.
+  //   · `esPisoEnTerreno()` decide, DENTRO de esa rama, si va contra el
+  //     terreno o contra la temperatura sol-aire.
+  // Y `prepararNodosMasa` excluye las exteriores. De modo que un piso que el
+  // usuario declara en contacto con el terreno pero clasifica como interior
+  // acaba siendo una losa de masa con la cara de abajo adiabática: sin flujo
+  // al terreno, sin renglón en el balance y sin ningún aviso. Es coherente
+  // internamente y no es lo que el usuario pidió. Este es el aviso.
+  (function(){
+    const mudos = (surfaces || []).filter(s => s.exterior === false && esPisoEnTerreno(s));
+    if(!mudos.length) return;
+    log(`⚠ ${mudos.length} superficie(s) declarada(s) en contacto con el terreno están `
+      + `clasificadas como «interior»: ${mudos.slice(0,4).map(s=>s.name||s.id).join(', ')}`
+      + `${mudos.length>4 ? ' y '+(mudos.length-4)+' más' : ''}. `
+      + `Así NO intercambian con el terreno ni aparecen en el balance — solo aportan `
+      + `inercia, con la cara inferior adiabática. Para que acoplen al terreno, `
+      + `clasifíquelas como «exterior» en el panel de propiedades.`, 'warn');
+  })();
 
   colorZona(); renderZoneTree(); updateStatus(); fitAll();
   // v6.0: aplicar visibility de zonas a meshes después de cargar
@@ -27912,7 +28803,7 @@ img{
   <h1>INFORME DE BALANCE ENERGÉTICO</h1>
   ${body}
   <div class="rpt-footer">
-    Generado: ${new Date().toLocaleString('es')} &nbsp;·&nbsp; Método: CIBSE Admittance Guide A (2015) &nbsp;·&nbsp; BioSim v13.1
+    Generado: ${new Date().toLocaleString('es')} &nbsp;·&nbsp; Método: CIBSE Admittance Guide A (2015) &nbsp;·&nbsp; BioSim v13.7
   </div>
 </div>
 <script>
@@ -27965,12 +28856,14 @@ function exportarInformeCSV(){
       ['Muros exteriores', 'Ganancia', eb.gainWalls||0],
       ['Cubierta',         'Ganancia', eb.gainRoof||0],
       ['Terreno',          'Ganancia', eb.gainFloor||0],
+      ['Entrepisos',       'Ganancia', eb.gainSlab||0],
       ['Ventilación',      'Pérdida',  eb.lossVent||0],
       ['Infiltración',     'Pérdida',  eb.lossInfil||0],
       ['Acristalamiento',  'Pérdida',  (eb.lossGlaz||0)+(eb.lossWindows||0)],
       ['Muros exteriores', 'Pérdida',  eb.lossWalls||0],
       ['Cubierta',         'Pérdida',  eb.lossRoof||0],
       ['Terreno',          'Pérdida',  eb.lossFloor||0],
+      ['Entrepisos',       'Pérdida',  eb.lossSlab||0],
     ];
     rows.forEach(([concept,tipo,val])=>{
       csv+=`"${z.name}","${concept}","${tipo}",${(val/1000).toFixed(2)}\n`;
@@ -28251,6 +29144,94 @@ function radColor(t){
 }
 
 // ── Main radiation calculation ───────────────────────────────────────────
+// ══════════════════════════════════════════════════════════════════════
+//  v13.3 · TRAZADO INTERIOR — IMPLEMENTACIÓN ÚNICA
+//
+//  La radiación que entra por los huecos la necesitan DOS consumidores con
+//  propósitos distintos:
+//    · el análisis de radiación, que quiere el mapa anual por superficie;
+//    · el balance térmico, que quiere saber hora a hora cuánta cae sobre una
+//      partición con masa, para metérsela a su nodo en vez de al aire.
+//  Son los mismos sensores, el mismo BVH, los mismos factores de vista y el
+//  mismo caché por dirección solar. Vive aquí una sola vez.
+// ══════════════════════════════════════════════════════════════════════
+const _TRAZ_QUANT = 2;          // cuantización de la dirección solar, grados
+const _TRAZ_PTS = A => Math.max(24, Math.min(400, Math.round(A * 40)));
+
+// `surfsAnalisis`: superficies candidatas a ser hueco.
+// `geomMap`: Map con .normal por id (vale surfGeom o surfGeomCache).
+// `tzIds`: Set de ids de zona cuyas superficies son obstáculo.
+function prepararTrazadoInterior(surfsAnalisis, geomMap, tzIds){
+  const vacio = { bvh:null, ventanas:[], celdas:0 };
+  const huecos = (surfsAnalisis || []).filter(s => _isGlazingSurf(s) && geomMap.get(s.id));
+  if(!huecos.length) return vacio;
+  const bvh = _buildShadowBVH(surfaces.filter(x => x.mesh && x.mesh.isMesh && tzIds.has(x.zoneId)));
+  if(!bvh || !bvh.root) return vacio;
+  const Y_ARRIBA = new THREE.Vector3(0, 1, 0);
+  const _q = new THREE.Quaternion();
+  const _dd = new THREE.Vector3();
+  const parches = _skyPatches();
+  const ventanas = [];
+  huecos.forEach(s => {
+    const g = geomMap.get(s.id);
+    const cn = surfaceCentroidNormal(s);
+    if(!cn || !g || !g.normal) return;
+    const dentro = g.normal.clone().negate();
+    const pts = _shadowSamplePoints(s, { centroid: cn.centroid, normal: g.normal },
+                                    _TRAZ_PTS(s.area))
+                  .map(p => p.clone().addScaledVector(dentro, 0.06));
+    const gl = (s.layers || []).find(l => { const m = getMat(l.matId); return m && m.cat === 'Vidrio'; });
+    const gm = gl ? getMat(gl.matId) : null;
+    const shgcH = (gm && gm.shgc != null) ? gm.shgc : (g.shgc || 0.6);
+    const dirtH = (gm && gm.dirt != null) ? gm.dirt : 0.95;
+    _q.setFromUnitVectors(Y_ARRIBA, dentro);
+    const vf = new Map();
+    let wTot = 0, wHit = 0;
+    for(const p of parches){
+      const w = p.dir.y * p.omega;
+      if(w <= 0) continue;
+      _dd.copy(p.dir).applyQuaternion(_q).normalize();
+      for(const o of pts){
+        wTot += w;
+        const h = _bvhClosestHit(bvh, o, _dd, 0.05, 300, s.id);
+        if(h && h.sid){ vf.set(h.sid, (vf.get(h.sid) || 0) + w); wHit += w; }
+      }
+    }
+    if(wTot > 0) vf.forEach((w, kk) => vf.set(kk, w / wTot));
+    ventanas.push({
+      s, sg: g, pts, tau: shgcH * dirtH, vf,
+      escapadoDif: wTot > 0 ? (wTot - wHit) / wTot : 1,
+      cache: new Map()
+    });
+  });
+  return { bvh, ventanas, celdas: 0 };
+}
+
+const _trazHaz = new THREE.Vector3();
+// Reparto del haz directo de un hueco para una dirección solar cuantizada.
+// Se traza la primera vez que esa dirección aparece y se reutiliza el resto
+// del año: la superficie donde cae el haz depende solo de la dirección del
+// sol, no de su magnitud.
+function trazadoInteriorReparto(tr, v, altQ, azQ){
+  const key = altQ + '|' + azQ;
+  let c = v.cache.get(key);
+  if(c) return c;
+  const dq = sunVector(altQ, azQ);
+  _trazHaz.copy(dq).negate();
+  const acc = new Map();
+  let nHit = 0;
+  for(const o of v.pts){
+    const h = _bvhClosestHit(tr.bvh, o, _trazHaz, 0.05, 300, v.s.id);
+    if(h && h.sid){ acc.set(h.sid, (acc.get(h.sid) || 0) + 1); nHit++; }
+  }
+  const n = v.pts.length || 1;
+  c = { lista: [...acc.entries()].map(([sid, q]) => [sid, q / n]),
+        escapado: (n - nHit) / n };
+  v.cache.set(key, c);
+  tr.celdas++;
+  return c;
+}
+
 async function calcularRadiacion(){
 
   // ── Activar panel inferior en pestaña Radiación ───────────────────────
@@ -28546,97 +29527,17 @@ async function calcularRadiacion(){
     _radResults.set(s.id, _ACUM_VACIO());
   });
 
-  const _intVentanas = [];
-  let _intBVH = null, _intNoRecept = 0, _intFueraModelo = 0, _intCeldas = 0;
-  // Cuantización de la dirección solar para el caché, en grados. El haz cae
-  // donde cae por la DIRECCIÓN del sol; 2° es del orden del paso horario
-  // (el sol recorre 15°/h, y cada hora se evalúa en su punto medio).
-  const _INT_QUANT = 2;
-  {
-    const huecos = extSurfs.filter(s => _isGlazingSurf(s) && surfGeom.get(s.id));
-    if(huecos.length){
-      // Obstáculos del trazado interior: todas las superficies con malla de
-      // las zonas analizadas. El rayo tiene que poder chocar con la cara
-      // interior de un muro, con una partición compartida o con otro vidrio.
-      _intBVH = _buildShadowBVH(surfaces.filter(x => x.mesh && x.mesh.isMesh && tzIds.has(x.zoneId)));
-      // DENSIDAD. El presupuesto de sombreado (1–9 sensores) no sirve aquí:
-      // con cinco rayos el depósito se cuantiza sobre la superficie que esos
-      // cinco golpean, y una esquirla de 0,1 m² alcanzada por uno de ellos
-      // salía con 197 kWh/m² mientras el piso de 58 m² salía con 58. Para
-      // RESOLVER dónde cae la mancha hace falta otro orden de magnitud. Es
-      // asumible porque el reparto se cachea por dirección solar y no se
-      // vuelve a trazar cada hora.
-      const PTS_INT = A => Math.max(24, Math.min(400, Math.round(A * 40)));
-      const Y_ARRIBA = new THREE.Vector3(0, 1, 0);
-      const _q = new THREE.Quaternion();
-      const _dd = new THREE.Vector3();
-      const parches = _skyPatches();
-      huecos.forEach(s => {
-        const sg = surfGeom.get(s.id);
-        const cn = surfaceCentroidNormal(s);
-        if(!cn) return;
-        const dentro = sg.normal.clone().negate();
-        const pts = _shadowSamplePoints(s, { centroid: cn.centroid, normal: sg.normal },
-                                        PTS_INT(s.area))
-                      .map(p => p.clone().addScaledVector(dentro, 0.06));
-        // τ del hueco: el MISMO producto que mete el balance térmico en la
-        // zona (SHGC · ensuciamiento), para que la energía repartida coincida
-        // exactamente con la ganancia solar del informe. Lo que cambia es
-        // dónde se deposita, no cuánta hay.
-        const gl = (s.layers || []).find(l => { const m = getMat(l.matId); return m && m.cat === 'Vidrio'; });
-        const gm = gl ? getMat(gl.matId) : null;
-        const shgcH = (gm && gm.shgc != null) ? gm.shgc : (sg.shgc || 0.6);
-        const dirtH = (gm && gm.dirt != null) ? gm.dirt : 0.95;
-        // ── Factores de vista hacia el interior, para la difusa transmitida.
-        // Los 145 parches de Tregenza girados para que el cenit del
-        // hemisferio apunte hacia dentro del local, pesados por coseno y
-        // ángulo sólido: la misma cuadratura del factor de vista al cielo.
-        _q.setFromUnitVectors(Y_ARRIBA, dentro);
-        const vf = new Map();
-        let wTot = 0, wHit = 0;
-        for(const p of parches){
-          const w = p.dir.y * p.omega;          // peso coseno × ángulo sólido
-          if(w <= 0) continue;
-          _dd.copy(p.dir).applyQuaternion(_q).normalize();
-          for(const o of pts){
-            wTot += w;
-            const h = _bvhClosestHit(_intBVH, o, _dd, 0.05, 300, s.id);
-            if(h && h.sid){ vf.set(h.sid, (vf.get(h.sid) || 0) + w); wHit += w; }
-          }
-        }
-        if(wTot > 0) vf.forEach((w, k) => vf.set(k, w / wTot));
-        _intVentanas.push({
-          s, sg, pts, tau: shgcH * dirtH, vf,
-          escapadoDif: wTot > 0 ? (wTot - wHit) / wTot : 1,
-          cache: new Map()
-        });
-      });
-    }
-  }
-
-  // Reparto del haz directo para una dirección solar cuantizada. Se construye
-  // la primera vez que esa dirección aparece y se reutiliza el resto del año:
-  // el bucle horario queda en una consulta, no en un trazado.
-  const _intHaz = new THREE.Vector3();
-  function _intReparto(v, altQ, azQ){
-    const k = altQ + '|' + azQ;
-    let c = v.cache.get(k);
-    if(c) return c;
-    const dq = sunVector(altQ, azQ);
-    _intHaz.copy(dq).negate();                 // dirección de propagación
-    const acc = new Map();
-    let nHit = 0;
-    for(const o of v.pts){
-      const h = _bvhClosestHit(_intBVH, o, _intHaz, 0.05, 300, v.s.id);
-      if(h && h.sid){ acc.set(h.sid, (acc.get(h.sid) || 0) + 1); nHit++; }
-    }
-    const n = v.pts.length || 1;
-    c = { lista: [...acc.entries()].map(([sid, q]) => [sid, q / n]),
-          escapado: (n - nHit) / n };
-    v.cache.set(k, c);
-    _intCeldas++;
-    return c;
-  }
+  // v13.3: la preparación del trazado interior vive ahora en
+  // prepararTrazadoInterior(), fuera de esta función, porque el BALANCE
+  // TÉRMICO necesita exactamente la misma —los sensores de cada hueco, el
+  // BVH, los factores de vista y el caché por dirección solar—. Tener dos
+  // copias de esto era garantizar que una se quedara atrás; ya pasó con el
+  // cálculo de irradiancia y con la ventilación.
+  const _traz = prepararTrazadoInterior(extSurfs, surfGeom, tzIds);
+  const _intVentanas = _traz.ventanas;
+  const _intBVH = _traz.bvh;
+  let _intNoRecept = 0, _intFueraModelo = 0;
+  const _INT_QUANT = _TRAZ_QUANT;
 
   // ── 8760-hour integration loop ───────────────────────────────────────
   let hr = 0;
@@ -28728,7 +29629,7 @@ async function calcularRadiacion(){
             const Idir = DNI * cosInc * sfH;
             if(Idir <= 0) continue;
             const Wtot = Idir * v.tau * v.s.area;     // W transmitidos directos
-            const rep  = _intReparto(v, altQ, azQ);
+            const rep  = trazadoInteriorReparto(_traz, v, altQ, azQ);
             for(const [sid, frac] of rep.lista){
               const r = _radResults.get(sid);
               const W = Wtot * frac;
@@ -28833,12 +29734,12 @@ async function calcularRadiacion(){
     window._radInterior = {
       nVentanas: _intVentanas.length, nReceptoras: _intNsup,
       kWhRepartidos: _intTotal, kWhFueraDelModelo: fuera, kWhSinReceptora: huerf,
-      kWhTransmitidoTotal: tot, nSensores: nSens, nCeldasSolares: _intCeldas,
+      kWhTransmitidoTotal: tot, nSensores: nSens, nCeldasSolares: _traz.celdas,
       cierrePct: tot > 0 ? 100 * (_intTotal + fuera + huerf) / tot : 100
     };
     log(`Trazado interior (primer rebote): ${_intTotal.toFixed(0)} de ${tot.toFixed(0)} kWh/año `
       + `transmitidos por ${_intVentanas.length} hueco(s) se depositan sobre `
-      + `${_intNsup} superficie(s) — ${nSens} sensores, ${_intCeldas} direcciones solares cacheadas.`
+      + `${_intNsup} superficie(s) — ${nSens} sensores, ${_traz.celdas} direcciones solares cacheadas.`
       + (fuera > 0.5 ? ` ${fuera.toFixed(0)} kWh (${(100*fuera/Math.max(tot,1e-9)).toFixed(0)} %) salen del modelo.` : ''),
         fuera > 0.25 * Math.max(tot, 1e-9) ? 'warn' : 'ok');
   }
@@ -29760,7 +30661,7 @@ function mostrarAcercaDeNuevo(){
   <div style="background:var(--bg2);border:1px solid var(--border);border-radius:10px;width:min(720px,96vw);max-height:90vh;overflow-y:auto;box-shadow:0 24px 60px rgba(0,0,0,.75);padding:30px 36px 24px">
     <div style="display:flex;align-items:flex-start;justify-content:space-between;margin-bottom:18px;border-bottom:2px solid var(--border);padding-bottom:14px">
       <div>
-        <div style="font-size:1.7rem;font-weight:800;color:var(--text);letter-spacing:.04em">BIO<em style="color:var(--accent);font-style:normal">SIM</em> <span style="font-size:.85rem;color:var(--text3);font-weight:400;margin-left:6px">v13.1</span></div>
+        <div style="font-size:1.7rem;font-weight:800;color:var(--text);letter-spacing:.04em">BIO<em style="color:var(--accent);font-style:normal">SIM</em> <span style="font-size:.85rem;color:var(--text3);font-weight:400;margin-left:6px">v13.7</span></div>
         <div style="font-size:.72rem;color:var(--text3);margin-top:4px;font-family:var(--font-mono)">Simulador Bioclimático Educativo</div>
       </div>
       <button onclick="document.getElementById('modalAcercaNew').remove()" style="background:none;border:none;font-size:1.5rem;color:var(--text3);cursor:pointer;padding:2px 8px;line-height:1">✕</button>
@@ -29839,6 +30740,430 @@ function mostrarAcercaDeNuevo(){
         <li style="margin-bottom:7px">Herramientas de modelo: inversión de normales, división de superficies
           fundidas al importar, separación por aristas reales del archivo de origen, visualización por zona
           y por etiqueta, y plano de sección arrastrable.</li>
+      </ul>
+
+      <div style="font-size:.8rem;font-weight:700;color:var(--accent);text-transform:uppercase;letter-spacing:.06em;border-bottom:1px solid var(--border);padding-bottom:4px;margin:20px 0 8px">Corregido en v13.7</div>
+      <ul style="padding-left:20px;margin:8px 0">
+        <li style="margin-bottom:7px"><strong style="color:var(--text)">El resumen de superficies exteriores
+          dejaba fuera categorías enteras.</strong> El desglose del registro enumeraba una lista escrita a
+          mano —muros, cubiertas, ventanas, claraboyas, pisos— mientras el área total sumaba <b>todas</b> las
+          superficies exteriores. Las losas, las puertas y las adiabáticas aportaban área sin aparecer en
+          ninguna categoría, así que el desglose no cuadraba con su propio total y nadie podía notarlo.
+          <br><br>
+          Se vio al correr un modelo de nueve zonas: decía «21 muros · 8 cubiertas · 10 ventanas · 0 pisos ·
+          área total 467,5 m²», y <b>115,9 m² de losa</b> no estaban en ninguna parte del resumen —justo las
+          superficies que más pesaban en sus pérdidas—.
+          <br><br>
+          Ahora las categorías <b>salen de contar lo que hay</b>, no de una lista: la suma del desglose es el
+          área total por construcción, van ordenadas por área descendente, y una etiqueta nueva aparece sola
+          sin que haya que acordarse de añadirla. Comprobado en cuatro modelos: el desglose cuadra con el
+          total en los cuatro, y destapa lo que estaba oculto —una puerta de 2,3 m² en uno, y en otro
+          <b>4 superficies adiabáticas con 141,8 m², el 61 % de su área exterior</b>, que era además su
+          categoría mayor—.</li>
+      </ul>
+
+      <div style="font-size:.8rem;font-weight:700;color:var(--accent);text-transform:uppercase;letter-spacing:.06em;border-bottom:1px solid var(--border);padding-bottom:4px;margin:20px 0 8px">Corregido en v13.6</div>
+      <p style="margin:8px 0;color:var(--text2)">De una segunda auditoría externa (8 dic 2026). Su hallazgo
+      principal —que el ejecutable entregado no contenía la v13.4— era un enredo de archivos subidos: se
+      auditó una copia antigua junto a la nueva, y el propio anexo de la auditoría la identifica como
+      v12.13. Pero debajo había cuatro cosas ciertas, y <b>ninguna era de la v13</b>: tres venían de mucho
+      antes y seguían vivas.</p>
+      <ul style="padding-left:20px;margin:8px 0">
+        <li style="margin-bottom:7px"><strong style="color:var(--text)">Una referencia de material que no
+          resuelve ya no simula como hormigón.</strong> <span style="font-family:var(--font-mono);font-size:.94em;color:var(--accent2)">getMat</span> devolvía
+          <span style="font-family:var(--font-mono);font-size:.94em;color:var(--accent2)">MATS[0]</span> —Hormigón Armado Denso— ante cualquier identificador
+          desconocido. Una capa de aislamiento cuya referencia se hubiera perdido simulaba con λ setenta
+          veces mayor, y el resultado salía <b>plausible</b>: algo más de oscilación térmica y nadie lo
+          nota. Es el peor modo de fallo que puede tener un simulador, porque no se delata.
+          <br><br>
+          Ahora la capa que falla se ve en magenta, se avisa al cargar nombrando las superficies y el
+          identificador que falta, y <b>la simulación no arranca</b> hasta asignarle material. Antes que un
+          número inventado, ninguno.</li>
+
+        <li style="margin-bottom:7px"><strong style="color:var(--text)">Un piso en terreno clasificado como
+          «interior» ya avisa en lugar de callarse.</strong> BioSim tiene dos interruptores para un mismo
+          concepto: <span style="font-family:var(--font-mono);font-size:.94em;color:var(--accent2)">exterior</span> decide si se ejecuta la física de terreno y si la
+          superficie entra en el balance; <span style="font-family:var(--font-mono);font-size:.94em;color:var(--accent2)">esPisoEnTerreno()</span> decide, dentro de esa
+          rama, si va contra el terreno o contra la temperatura sol-aire. Y los nodos de masa excluyen las
+          exteriores. De modo que un piso declarado en contacto con el terreno pero clasificado como
+          interior —lectura muy natural: un piso no «da a la intemperie»— acababa siendo una losa flotante
+          perfectamente aislada: sin flujo al terreno, sin renglón en el balance y sin un solo aviso.
+          <br><br>
+          Medido en <span style="font-family:var(--font-mono);font-size:.94em;color:var(--accent2)">Zonas2</span>, forzando esa clasificación en sus 6 pisos: la
+          superficie exterior pasa de 272,6 a 200,6 m², los pisos acoplados al terreno de 6 a <b>0</b>, las
+          particiones con nodo de masa de 10 a 16, y <b>437 y 491 kWh/año</b> de pérdida contra el terreno
+          en las dos primeras zonas <b>desaparecen</b>. Ahora el registro nombra esas superficies y dice qué
+          hacer.</li>
+
+        <li style="margin-bottom:7px"><strong style="color:var(--text)">Los topes de <em>f</em> y de <em>Y</em>
+          dejan de morder en silencio.</strong> El cálculo acota la admitancia a Y ≤ 14 W/(m²·K) —el techo
+          práctico de CIBSE— y el factor de decremento a f ∈ [0,01; 1]. Los límites son defendibles; actuar
+          sin dejar rastro no lo era. Ahora cada caso se cuenta y se informa, y cada uno dice algo distinto:
+          Y por encima de 14 es una construcción fuera del rango tabulado del método; f mayor que 1 es
+          imposible en un cerramiento pasivo y señala un problema en la matriz armónica, no en la pared; f
+          por debajo de 0,01 es amortiguamiento casi total, esperable con mucha masa.
+          <br><br>
+          Comprobado: en los seis modelos de prueba <b>ningún tope actúa</b>. Con un hormigón de 2 m sí, y
+          el aviso sale.</li>
+
+        <li style="margin-bottom:7px"><strong style="color:var(--text)">El zoom de la rueda se ancla al cursor
+          y ya no hace caminar la vista.</strong> En ortográfica se centraba en el frustum y en perspectiva
+          el avance hacia el cursor ocurría solo al acercar. Dos consecuencias, y la segunda es la que se
+          notaba sin saber por qué: alejar no estaba anclado, y el objetivo de órbita se movía al acercar
+          pero no volvía al alejar, así que rueda arriba-abajo repetida lo hacía <b>caminar por el
+          modelo</b>. El comentario de la versión anterior prometía que ir y volver devolvía exactamente el
+          mismo zoom: era cierto para la distancia y falso para el objetivo.
+          <br><br>
+          Ahora es una homotecia alrededor del punto <em>P</em> bajo el cursor:
+          <div style="font-family:var(--font-mono);font-size:.9em;background:var(--bg3);padding:6px 10px;border-radius:4px;margin:6px 0">camTarget' = P + k·(camTarget − P)&nbsp;&nbsp;&nbsp;&nbsp;camR' = k·camR</div>
+          Con la distancia y el frustum escalados por el mismo <em>k</em>, la proyección de <em>P</em> en
+          pantalla no se mueve, y aplicar <em>k</em> y luego 1/<em>k</em> devuelve el estado exacto. Se usa
+          el <em>k</em> efectivo y no el pedido, para que contra los topes de distancia el objetivo no siga
+          moviéndose mientras el zoom ya no cambia.
+          <br><br>
+          Verificado: desvío del punto anclado <b>2·10⁻¹⁶</b> en unidades de pantalla, en perspectiva y en
+          las dos vistas ortográficas probadas; deriva del objetivo tras diez idas y vueltas,
+          <b>9·10⁻¹⁵</b>. Y se refresca la matriz de la cámara en
+          <span style="font-family:var(--font-mono);font-size:.94em;color:var(--accent2)">updateCamera</span> en lugar de dejarlo al render, porque dos eventos de rueda
+          llegados entre dos fotogramas —corriente en un trackpad— lanzaban el segundo rayo con la cámara
+          del fotograma anterior.</li>
+
+        <li style="margin-bottom:7px"><strong style="color:var(--text)">Y dos cifras de esta documentación
+          estaban mal.</strong> La fracción de solar absorbido que entra en la masa se daba como «0,85 para
+          hormigón de 200 mm» en el manual y «0,87» en un comentario del código. Medido con el propio
+          código: hormigón de 200 mm reparte <b>0,92</b>. El 0,87 era hormigón con la malla de 3 nodos de la
+          v13.2, que la v13.4 afinó a 5; y el 0,85 <b>es ladrillo macizo</b>, no hormigón —se midió sobre
+          otra pared y se escribió mal el material—.
+          <br><br>
+          Corregidas las dos, pero el fondo importa más que el número: esa fracción <b>no es una propiedad
+          del material</b> y no debía presentarse como tal. Depende de dónde cae el primer nodo, que es una
+          decisión numérica, y tiende a 1 al afinar la malla. Eso no es un defecto: es el límite correcto,
+          porque el solar absorbido es un flujo de superficie y el retorno al aire ya lo hace aparte el
+          término convectivo. También se ha acotado el <b>+14,6 %</b> de la conducción interzonal, que
+          describe las particiones de un modelo concreto y no una constante del método.</li>
+      </ul>
+
+      <div style="font-size:.8rem;font-weight:700;color:var(--accent);text-transform:uppercase;letter-spacing:.06em;border-bottom:1px solid var(--border);padding-bottom:4px;margin:20px 0 8px">Corregido en v13.5</div>
+      <ul style="padding-left:20px;margin:8px 0">
+        <li style="margin-bottom:7px"><strong style="color:var(--text)">Las losas de entrepiso ya no figuran como
+          pérdidas «contra el terreno».</strong> Toda superficie horizontal hacia abajo caía en la misma
+          partida del balance, rotulada «Terreno»: una losa de entrepiso aparecía como ganancia o pérdida
+          contra el suelo aunque no toque el suelo. Confuso, y leído literalmente, falso.
+          <br><br>
+          Ahora son <b>dos partidas separadas</b> en todas partes —informe, gráficas de reparto, tabla por
+          zona, panel por período, CSV y registro—: <b>Terreno</b> para lo que de verdad apoya, y
+          <b>Entrepisos</b> para las losas de entrepiso y los pisos elevados sobre un vacío o sobre un
+          espacio no climatizado.
+          <br><br>
+          Quién decide no es la etiqueta a secas sino <span style="font-family:var(--font-mono);font-size:.94em;color:var(--accent2)">esPisoEnTerreno()</span>, que ya
+          era el criterio único del motor: por defecto manda la etiqueta —«Piso» sí, «Losa» no— y la
+          casilla de contacto con terreno del panel de propiedades manda sobre ella. Así se respeta tanto
+          un piso elevado marcado como no apoyado como una losa que el usuario marca apoyada.
+          <br><br>
+          <b>La física ya era correcta desde v11.7</b>: una losa intercambia con el aire exterior, no con
+          el terreno. Lo que faltaba era que el informe lo dijera.</li>
+
+        <li style="margin-bottom:7px"><strong style="color:var(--text)">Y al verificarlo apareció lo que de
+          verdad causaba el síntoma.</strong> Separar la partida no bastaba, porque en los archivos
+          antiguos <b>ninguna</b> losa llegaba a contarse como entrepiso. El motivo: las versiones
+          anteriores a la v11.7 escribían el indicador
+          <span style="font-family:var(--font-mono);font-size:.94em;color:var(--accent2)">groundContact: true</span> en <b>todas</b> las superficies del proyecto
+          —muros, puertas, ventanas, cubiertas, incluso las adiabáticas—. En esas superficies el dato no
+          significa nada, pero en las horizontales hacia abajo sí: el motor lo toma como decisión explícita
+          del usuario y manda sobre la etiqueta. Resultado: en un archivo antiguo <b>cualquier</b> losa de
+          entrepiso quedaba acoplada al terreno.
+          <br><br>
+          Medido sobre ocho archivos de proyecto: <b>cuatro</b> traen el residuo, y tres de ellos en casi
+          todas sus superficies —168 de 168 en uno, 43 de 43 en otro—.
+          <br><br>
+          Al cargar, BioSim lo detecta y lo descarta. El criterio para distinguir residuo de decisión es
+          concreto: <b>si el archivo trae el indicador en alguna superficie que no puede tener contacto con
+          el terreno</b>, quien lo escribió no estaba aplicando la regla, y entonces ninguno de sus valores
+          es una decisión; se descartan todos y vuelve a mandar la etiqueta. Un archivo guardado por v11.7
+          o posterior solo lleva el indicador donde tiene sentido, así que no le afecta —comprobado: tres
+          de los ocho archivos de prueba quedan intactos—.
+          <br><br>
+          El registro avisa de cuántas superficies traían el residuo y <b>nombra las que cambian de
+          criterio</b>, para que se pueda volver a marcar la casilla o cambiar la etiqueta a «Piso» si
+          alguna de verdad apoya sobre el terreno.</li>
+
+        <li style="margin-bottom:7px"><strong style="color:var(--text)">Qué cambia en los resultados.</strong>
+          Solo en los modelos que tenían losas con el indicador heredado. En los seis modelos de prueba
+          cambia <b>uno</b>: un aula cuyo piso está etiquetado «Losa» deja de acoplarse al terreno y su
+          máxima baja 0,17 °C, con la partida pasando de 327 kWh/año de «Terreno» a 831 kWh/año de
+          «Entrepisos». Los otros cinco dan series horarias <b>idénticas</b> hora por hora: o sus pisos
+          están etiquetados «Piso», o el archivo no traía el residuo.
+          <br><br>
+          Si en ese aula el piso sí apoya sobre el terreno —que es lo probable—, la etiqueta correcta es
+          «Piso», y el aviso del registro lo señala al cargar.</li>
+      </ul>
+
+      <div style="font-size:.8rem;font-weight:700;color:var(--accent);text-transform:uppercase;letter-spacing:.06em;border-bottom:1px solid var(--border);padding-bottom:4px;margin:20px 0 8px">Nuevo en v13.4</div>
+      <div style="font-size:.62rem;color:var(--text3);margin:0 0 10px;line-height:1.6">
+        Cuarta y última etapa de los nodos de masa: las particiones compartidas entre zonas. Y antes de
+        construir sobre él, se puso a prueba el integrador.
+      </div>
+      <ul style="padding-left:20px;margin:8px 0">
+        <li style="margin-bottom:7px"><strong style="color:var(--text)">Se probó el «hopscotch» de ApacheSim
+          y no sirve aquí.</strong> Es el método que usa IES VE: paso explícito e implícito a nodos
+          alternos, sin resolver ningún sistema. Atractivo porque sería más exacto y más barato a la vez.
+          <br><br>
+          Medido: <b>54 %</b> de error en la admitancia de un tablero de madera de un solo nodo y
+          <b>22 h</b> de desfase en un panel sándwich. La causa es que su barrida explícita exige
+          <span style="font-family:var(--font-mono);font-size:.94em;color:var(--accent2)">Δt &lt; 2C/ΣG</span> en <b>cada</b> nodo: nueve de los diez cerramientos de
+          prueba lo cumplen a 1.200 s, pero el sándwich con chapas de 1 mm pide 274 s. ApacheSim puede
+          usarlo porque coloca los nodos según el número de Fourier <em>para su paso temporal</em>; aquí el
+          reparto lo manda la profundidad de penetración diaria, que es otro criterio. Hacerlo viable
+          obligaría a rehacer la discretización alrededor de Δt y no daría más exactitud que la
+          alternativa.</li>
+
+        <li style="margin-bottom:7px"><strong style="color:var(--text)">En su lugar, método θ con θ = 2/3.</strong>
+          El error que quedaba frente a la ISO 13786 no era espacial sino temporal: añadir nodos no lo
+          bajaba, reducir Δt sí. El método θ (θ = 1 es Euler implícito, θ = 0,5 Crank-Nicolson) conserva la
+          estructura tridiagonal, así que la condensación estática del solver sigue valiendo sin cambios.
+          Peor error sobre diez cerramientos a Δt = 1.200 s:
+          <br><br>
+          · θ = 0,50 — Y 1,0 % · U·f 8,2 % · desfase 0,24 h · <i>el sándwich repica 0,32 K de 10</i><br>
+          · <b>θ = 2/3 — Y 1,2 % · U·f 11,2 % · desfase 0,36 h · todos monótonos</b><br>
+          · θ = 1,00 — Y 1,6 % · U·f 16,6 % · desfase 0,62 h · todos monótonos ← v13.3
+          <br><br>
+          Se elige 2/3: un tercio menos de error en la transmitancia periódica, el desfase casi a la mitad
+          y <b>ninguna</b> oscilación. Crank-Nicolson puro daría algo más de exactitud a cambio de un
+          repique amortiguado en nodos muy rígidos. Aviso honesto: solo θ = 0,5 es de segundo orden; 2/3
+          sigue siendo de primer orden, con el coeficiente más pequeño. El efecto global es pequeño
+          —−0,06 °C de pico en el modelo con particiones—, porque lo que mejora es la respuesta del muro,
+          no el balance de la zona.</li>
+
+        <li style="margin-bottom:7px"><strong style="color:var(--text)">Una capa sin masa ya no lleva nodo.</strong>
+          Las cámaras de aire tenían un nodo de capacidad cero: una ecuación degenerada que además impide
+          cualquier esquema con paso explícito. Ahora aportan solo resistencia, que se suma al contacto
+          siguiente o a la película del borde — lo mismo que hace ApacheSim con ellas.</li>
+
+        <li style="margin-bottom:7px"><strong style="color:var(--text)">Etapa 4: las particiones compartidas
+          tienen nodo.</strong> Hasta v13.3 una partición entre dos zonas se acoplaba con
+          <span style="font-family:var(--font-mono);font-size:.94em;color:var(--accent2)">UA·(T_A − T_B)</span> en <b>régimen estacionario</b> —transmitía como si no
+          tuviera masa— y además recibía admitancia por separado hacia cada zona. Ahora es <b>un único
+          elemento</b> con una cadena de nodos y una conductancia de cara hacia cada lado; la eliminación
+          sigue siendo exacta y produce términos cruzados en la matriz de zonas.
+          <br><br>
+          La orientación la fija una convención, porque con los dos lados dentro del edificio no la decide
+          la intemperie: la zona propia ve la última capa y la vecina la primera. Es la que BioSim ya usaba
+          implícitamente —el acoplamiento interzonal calculaba las propiedades de la vecina con las capas
+          invertidas— y la misma idea que ApacheSim, donde el «interior» de una partición interna es el
+          lado que da al espacio con índice menor en el navegador de salas. Sin una regla así, un muro con
+          el aislamiento en una cara quedaría indefinido.
+          <br><br>
+          <b>Autocomprobación:</b> por reciprocidad la condensación debe cumplir
+          <span style="font-family:var(--font-mono);font-size:.94em;color:var(--accent2)">gA·SN[0] = gB·S0[n−1]</span>. Se cumple a <b>2·10⁻¹⁶</b> incluso con
+          apilados asimétricos — si el acoplamiento cruzado tuviera un signo o un índice mal, esa
+          identidad fallaría. Y la energía se conserva: residuo del <b>0,0072 %</b> sobre las diez
+          particiones compartidas de un modelo multizona.</li>
+
+        <li style="margin-bottom:7px"><strong style="color:var(--text)">De paso: la conducción interzonal era
+          un 14,6 % alta.</strong> El <span style="font-family:var(--font-mono);font-size:.94em;color:var(--accent2)">UA</span> antiguo salía de
+          <span style="font-family:var(--font-mono);font-size:.94em;color:var(--accent2)">calcParams</span>, que usa Rsi + Rse = 0,13 + 0,04 para las películas. Pero
+          una partición entre dos locales acondicionados tiene <b>Rsi en las dos caras</b>. Medido sobre un
+          modelo multizona: la conductancia estacionaria aire-aire de la cadena coincide exactamente con el
+          valor correcto, y el UA antiguo lo superaba en <b>+14,6 %</b> en todas las particiones
+          compartidas de ese modelo.
+          <br><br>
+          <b>Ese porcentaje es de ese apilado, y no se puede extrapolar.</b> El error vale
+          <span style="font-family:var(--font-mono);font-size:.94em;color:var(--accent2)">(Rsi+Rsi)/(Rsi+Rse) − 1</span> ponderado por el peso de las películas sobre
+          la resistencia total: cuanto más ligera y conductora la partición, mayor el sesgo. En el extremo,
+          un hormigón desnudo de 200 mm —casi toda su resistencia son las películas— da +32 %; una partición
+          bien aislada, donde las películas apenas cuentan, se queda en pocos puntos. El 14,6 % describe las
+          particiones de <span style="font-family:var(--font-mono);font-size:.94em;color:var(--accent2)">Zonas2</span>, no una constante del método.</li>
+
+        <li style="margin-bottom:7px"><strong style="color:var(--text)">Qué cambia en los resultados, y por qué
+          la oscilación AUMENTA.</strong> Solo se mueve el modelo multizona, y bastante: en
+          <span style="font-family:var(--font-mono);font-size:.94em;color:var(--accent2)">Zonas2</span> (6 zonas, 10 particiones compartidas) el pico medio pasa de
+          38,27 a <b>39,95 °C</b> y la oscilación media de 16,54 a <b>19,25 K</b>.
+          <br><br>
+          Que añadir masa aumente la oscilación parece contradictorio, y no lo es: el modelo antiguo daba a
+          cada partición compartida <b>admitancia hacia las dos zonas por separado</b>, cada una calculada
+          como si el otro lado estuviera a temperatura constante. Eso es una amortiguación doble que un
+          muro de masa finita no puede dar — el mismo tipo de depósito isotermo inventado que la etapa 1
+          encontró en las particiones interiores. Al sustituirlo por la masa real, y al corregir el +14,6 %
+          de conducción que ataba las zonas entre sí, las zonas recuperan su oscilación propia.
+          <br><br>
+          Comprobado con una sonda deliberada que deja la admitancia antigua <i>además</i> del nodo:
+          amortigua todavía más (oscilación media 15,23 K) que el modelo antiguo (16,54 K), mientras el
+          nodo solo da 19,25 K. Esa es la medida de lo que valdría el error si no se retirara.
+          <br><br>
+          Los otros cinco modelos de prueba no cambian ni una milésima: o no tienen particiones
+          compartidas, o están marcadas adiabáticas.</li>
+      </ul>
+
+      <div style="font-size:.8rem;font-weight:700;color:var(--accent);text-transform:uppercase;letter-spacing:.06em;border-bottom:1px solid var(--border);padding-bottom:4px;margin:20px 0 8px">Nuevo en v13.3</div>
+      <div style="font-size:.62rem;color:var(--text3);margin:0 0 10px;line-height:1.6">
+        Tercera etapa: el sol que el trazado interior de v13.1 sabe depositar sobre cada superficie llega
+        por fin a los nodos de masa de v13.2. Con eso un muro Trombe no ventilado deja de ser imposible de
+        representar.
+      </div>
+      <ul style="padding-left:20px;margin:8px 0">
+        <li style="margin-bottom:7px"><strong style="color:var(--text)">El sol llega a la masa.</strong> Hasta
+          v13.2 todo el solar transmitido iba al nodo de <b>aire</b> en el instante en que cruzaba el
+          vidrio. Por eso una partición con masa no podía calentarse por encima del aire, y por eso un muro
+          Trombe no se podía simular: le faltaba el mecanismo entero, no precisión.
+          <br><br>
+          Ahora el trazado interior dice qué fracción de lo que entra por cada hueco cae sobre cada
+          superficie, y de la parte que cae sobre una partición con nodo se absorbe la absortancia α del
+          acabado; el resto vuelve al aire, que es el proxy honesto de la reflexión mientras no haya
+          interreflexión entre superficies interiores. De lo absorbido en la cara, la fracción que fluye
+          hacia dentro del muro <b>no se inventa</b>: con la superficie sin masa, resolver su balance da
+          <span style="font-family:var(--font-mono);font-size:.94em;color:var(--accent2)">Rsi/(Rsi + Δe/2λ)</span>. Inyectar todo en el primer nodo habría
+          sobreestimado lo que entra.
+          <br><br>
+          <b>Esa fracción no es una propiedad del material</b>, y conviene no leerla como tal: depende de Δe,
+          es decir de dónde cae el primer nodo, que es una decisión numérica. Medido con la malla actual:
+          <table style="width:100%;border-collapse:collapse;margin:8px 0;font-size:.92em">
+            <tr><td style="padding:2px 6px"><b>Hormigón armado 200 mm</b></td><td style="padding:2px 6px">5 nodos · Δe=40 mm</td><td style="padding:2px 6px"><b>0,92</b> al muro</td></tr>
+            <tr><td style="padding:2px 6px"><b>Ladrillo macizo 200 mm</b></td><td style="padding:2px 6px">6 nodos · Δe=33 mm</td><td style="padding:2px 6px"><b>0,85</b> al muro</td></tr>
+          </table>
+          Y sobre el mismo hormigón, al afinar la malla: 0,87 con 3 nodos · 0,92 con 5 · 0,96 con 10 ·
+          0,99 con 50. Que tienda a 1 <b>no es un defecto, es el límite correcto</b>: el solar absorbido es
+          un flujo de superficie, entra entero en el sólido, y el retorno al aire ya lo hace aparte el
+          término convectivo. El reparto es la eliminación exacta del nodo de superficie sin masa cuando el
+          primer nodo está media rebanada adentro, no una hipótesis sobre cómo se divide el calor absorbido.
+          <br><br>
+          Y lo que se lleva el muro <b>se descuenta del aire</b>. Sin eso la energía entraría dos veces: una
+          al aire en la rama de acristalamientos y otra a la masa. El total que entra a zona + masa no
+          cambia; cambia el camino y, con él, cuándo llega.</li>
+
+        <li style="margin-bottom:7px"><strong style="color:var(--text)">Verificado por conservación, no por
+          parecido.</strong> Sobre un año completo, el intercambio convectivo más el aporte solar iguala la
+          variación de energía interna del muro con un residuo del <b>0,000155 %</b> —lo que queda es
+          acumulación de coma flotante sobre 26.280 pasos—. Es la prueba que delata un error de signo o un
+          descuento mal hecho, y no la delata ninguna otra.
+          <br><br>
+          En el modelo ESTRATEGIAS las dos particiones interiores absorben 621 y 536 kWh/año de sol y
+          ceden 599 y 514 kWh/año al local, quedándose con unos 22 kWh cada una como calentamiento neto del
+          año. El efecto sobre la zona es modesto —T máx 41,22 → <b>41,01 °C</b>— porque lo redirigido es
+          el 11 % de lo que entra por los huecos; lo que cambia no es cuánta energía, sino a qué hora.</li>
+
+        <li style="margin-bottom:7px"><strong style="color:var(--text)">El comportamiento es el de una masa
+          cargada por el sol.</strong> Medido sobre un muro de hormigón de 200 mm con acabado oscuro: de día
+          la cara queda <b>por debajo</b> del aire porque absorbe (−1,7 K en el peor momento), de noche
+          <b>por encima</b> porque cede (+2,5 K), el 64 % de las horas del año está más caliente que el
+          aire, y el máximo del <b>centro</b> del muro llega <b>5,6 h después</b> que el del aire. Ese
+          retardo es la mitad interesante de un muro Trombe y antes no existía en absoluto.</li>
+
+        <li style="margin-bottom:7px"><strong style="color:var(--text)">Nueva salida: la temperatura del
+          muro.</strong> Para cada partición con nodo se guarda la temperatura horaria de la <b>cara</b>
+          expuesta y la del <b>centro</b> del muro. Es lo que hay que mirar para leer un muro Trombe:
+          cuánto se calienta la cara y con cuántas horas de retardo llega el calor al interior.</li>
+
+        <li style="margin-bottom:7px"><strong style="color:var(--text)">Una sola implementación del trazado.</strong>
+          La radiación que entra por los huecos la necesitan ahora dos consumidores: el análisis de
+          radiación, que quiere el mapa anual, y el balance térmico, que quiere la hora. Son los mismos
+          sensores, el mismo BVH, los mismos factores de vista y el mismo caché por dirección solar, así
+          que se factorizaron fuera de las dos funciones. Tener dos copias era garantizar que una se
+          quedara atrás; ya pasó en este código con el cálculo de irradiancia y con la ventilación.
+          Comprobado que la factorización no cambia nada: mismo número de receptoras, mismos sensores,
+          mismas celdas y el mismo cierre exacto.
+          <br><br>
+          Coste: el balance térmico sube de 3,2 a 4,5 s en el modelo con particiones; en los que no tienen
+          nodos no se arma el trazado y el tiempo no se mueve.</li>
+
+        <li style="margin-bottom:7px"><strong style="color:var(--text)">Cómo modelar un muro Trombe, y qué
+          sigue faltando.</strong> El acristalamiento, como superficie exterior. El muro másico detrás, como
+          <b>partición interior</b> de la zona y no como exterior: así no recibe temperatura sol-aire ni
+          viento —correcto, está detrás del vidrio— y en cambio recibe por trazado el sol que cruza el
+          cristal.
+          <br><br>
+          Lo que queda fuera es la <b>cámara</b>: el muro intercambia directamente con el aire de la zona,
+          sin un volumen de aire intermedio. Eso equivale a un Trombe <b>no ventilado</b> con la cámara
+          contabilizada dentro del local. Un Trombe <b>ventilado</b> por termosifón necesitaría un nodo de
+          aire para la cámara y un caudal por flotación, que no está. Y sigue pendiente la <b>etapa 4</b>:
+          las particiones compartidas entre dos zonas, hoy acopladas en régimen estacionario más admitancia
+          por separado hacia cada lado.</li>
+      </ul>
+
+      <div style="font-size:.8rem;font-weight:700;color:var(--accent);text-transform:uppercase;letter-spacing:.06em;border-bottom:1px solid var(--border);padding-bottom:4px;margin:20px 0 8px">Nuevo en v13.2</div>
+      <div style="font-size:.62rem;color:var(--text3);margin:0 0 10px;line-height:1.6">
+        Primeras dos etapas de los nodos de temperatura por superficie, empezando por donde tiene sentido
+        empezar: las particiones internas, que tienen las dos caras dentro y por tanto no arrastran ninguna
+        de las dificultades de la frontera exterior.
+      </div>
+      <ul style="padding-left:20px;margin:8px 0">
+        <li style="margin-bottom:7px"><strong style="color:var(--text)">Las particiones internas tienen nodos de
+          temperatura propios.</strong> Hasta v13.1 entraban al balance por un solo término, la admitancia
+          <span style="font-family:var(--font-mono);font-size:.94em;color:var(--accent2)">Q = Y·A·(Ti_media_24h − Ti)</span>: un amortiguador cíclico sin temperatura
+          propia, que solo podía empujar el aire hacia su propia media diaria.
+          <br><br>
+          Y había un problema de fondo escondido ahí. La admitancia <em>Y</em> de la ISO 13786 está definida
+          <b>con la cara opuesta a temperatura constante</b>, de modo que aplicarla a una partición interior
+          la acoplaba a un depósito isotermo que no existe en el modelo. Para un tabique de yeso de 13 mm eso
+          daba <em>Y</em> = 4,5 W/m²K —prácticamente su propia <em>U</em>— cuando su admitancia efectiva real,
+          con las dos caras al mismo aire, es <b>0,85</b>. El modelo le atribuía un sumidero de calor
+          inventado; a los cerramientos másicos, al contrario, les quitaba inercia.
+          <br><br>
+          Ahora cada partición se discretiza en una <b>cadena de nodos RC en el espesor</b>. Cada capa se
+          parte en rebanadas de espesor ≤ δ/3, con δ la profundidad de penetración diaria de su material
+          —una rebanada más fina resuelve la onda diaria—, topes de 10 por capa y 16 en total, y la
+          capacidad de cada nodo es ρ·cp·Δe <b>completa</b>: no la recortada a δ que devuelve
+          <span style="font-family:var(--font-mono);font-size:.94em;color:var(--accent2)">calcParams</span>, que es correcta para el método de admitancia pero
+          almacenaría de menos en una cadena de nodos.</li>
+
+        <li style="margin-bottom:7px"><strong style="color:var(--text)">Contrastado contra la ISO 13786, no
+          contra sí mismo.</strong> Se excitó la cadena con una senoide de 24 h y se midieron las mismas
+          magnitudes que da la matriz compleja, usando la implementación independiente que destapó el fallo
+          de <em>f</em> en v13.0. Al paso temporal que BioSim usa por defecto:
+          <br><br>
+          · admitancia <em>Y</em>, una cara con la otra constante — <b>±1,6 %</b> sobre once cerramientos<br>
+          · desfase — <b>±0,36 h</b><br>
+          · admitancia efectiva con las <b>dos</b> caras al mismo aire — <b>±3,1 %</b> frente al valor
+          analítico de dos semi-muros con el plano central adiabático, que es lo que es una partición
+          simétrica<br>
+          · transmitancia periódica <em>U·f</em> — de −0,5 % a −17 %
+          <br><br>
+          Ese último residuo <b>no es la cadena, es el integrador</b>: al mitad del paso temporal el error se
+          mitad (Euler implícito es de primer orden) y con Δt = 30 s baja a −1,7 % en hormigón. Subir los
+          sub-pasos por hora de 3 a 6 lo reduce a la mitad. En esta etapa <em>U·f</em> no interviene: una
+          partición con las dos caras en la misma zona no transmite calor a ningún sitio.
+          <br><br>
+          La implementación en JavaScript coincide con el prototipo de referencia en un <b>0,006 %</b>, y
+          <b>la energía se conserva de forma exacta</b>: sobre un año completo, lo que la zona entrega a la
+          masa iguala la variación de su energía interna con un residuo del <b>0,00000 %</b>. Es la prueba
+          que delata un error de signo o un acoplamiento mal armado, y no la delata ninguna otra.</li>
+
+        <li style="margin-bottom:7px"><strong style="color:var(--text)">El solver no crece: condensación
+          estática.</strong> Añadir las filas de nodo al sistema lo llevaría de N zonas a N+P, y la
+          eliminación gaussiana es O(n³): con 6 zonas y 20 particiones de 3 nodos el solver pasaría de 216 a
+          287.000 operaciones por sub-paso, unas 30.000 veces por simulación. En vez de eso, cada cadena se
+          elimina analíticamente por complemento de Schur y aporta a la ecuación de su zona una conductancia
+          equivalente y un término fuente. Es <b>exacto</b>, no una aproximación —el resultado es idéntico al
+          de resolver el sistema completo— y el coste es lineal en el número de nodos. El tiempo de
+          simulación no se mueve.</li>
+
+        <li style="margin-bottom:7px"><strong style="color:var(--text)">Una cara por defecto, y por qué.</strong>
+          Un polígono interior representa un muro con dos caras, y si la partición divide el interior de la
+          zona las dos dan al mismo aire. Pero esta etapa cambia <b>una sola cosa</b> —el atajo de la
+          admitancia por un nodo real—, no la superficie de intercambio. Medido sobre el modelo ESTRATEGIAS
+          (partición interior de 37,5 m², Cm = 182 kJ/m²K):
+          <br><br>
+          · v13.1, admitancia — T máx <b>42,52 °C</b>, oscilación 28,92 K<br>
+          · nodo, <b>1 cara</b> — T máx <b>41,22 °C</b> (−1,30), oscilación 27,65 K<br>
+          · nodo, 2 caras — T máx 35,77 °C (−6,74), oscilación 20,70 K<br>
+          · 2 caras <i>y además</i> la admitancia — T máx 33,57 °C (−8,95) ← sonda deliberada
+          <br><br>
+          Con una cara el resultado apenas se mueve, que es exactamente la señal de que la masa <b>no</b> se
+          está contando dos veces. La última fila es una sonda que deja la admitancia puesta además del nodo:
+          mueve 2,2 K más en la misma dirección, y mide lo que valdría el error si no se retirara. Pasar a dos
+          caras es una decisión de modelado, no un ajuste; es un interruptor en el código y quien monta el
+          modelo sabe si esa partición divide el interior de la zona.
+          <br><br>
+          En el resto de los modelos de prueba <b>no cambia nada</b> hora por hora: sus particiones interiores
+          o no existen, o están marcadas adiabáticas, o son compartidas entre zonas.</li>
+
+        <li style="margin-bottom:7px"><strong style="color:var(--text)">Lo que falta para un muro Trombe.</strong>
+          Esto es el soporte, no el muro Trombe. Falta la <b>etapa 3</b>: que el nodo reciba el sol que el
+          trazado interior de v13.1 ya sabe depositar sobre cada superficie, con la absortancia del acabado.
+          Sin eso la radiación sigue yendo íntegra al aire y el muro no se calienta por encima de él, que es
+          justo el mecanismo. Y la <b>etapa 4</b>: las particiones compartidas entre dos zonas, hoy acopladas
+          en régimen estacionario más admitancia por separado hacia cada lado. Un Trombe <i>ventilado</i> por
+          termosifón necesitaría además un nodo de aire para la cámara y un caudal por flotación, que es otra
+          pieza.</li>
       </ul>
 
       <div style="font-size:.8rem;font-weight:700;color:var(--accent);text-transform:uppercase;letter-spacing:.06em;border-bottom:1px solid var(--border);padding-bottom:4px;margin:20px 0 8px">Nuevo en v13.1</div>
@@ -30586,9 +31911,19 @@ function mostrarAcercaDeNuevo(){
         <li style="margin-bottom:7px"><strong style="color:var(--text)">Sin interreflexión entre superficies.</strong> Igual que
           Ecotect, los obstáculos bloquean pero no devuelven radiación. La reflejada procede únicamente
           del plano de terreno mediante una albedo global.</li>
-        <li style="margin-bottom:7px"><strong style="color:var(--text)">Método pseudo-dinámico.</strong> Las admitancias resuelven
-          la respuesta cíclica en torno a un valor medio; no es un balance dinámico hora a hora con
-          funciones de transferencia como el de EnergyPlus o TAS.</li>
+        <li style="margin-bottom:7px"><strong style="color:var(--text)">Método pseudo-dinámico, con una
+          excepción.</strong> Las admitancias resuelven la respuesta cíclica en torno a un valor medio; no
+          es un balance dinámico hora a hora con funciones de transferencia como el de EnergyPlus o TAS.
+          La excepción son las <b>particiones internas</b>, que desde v13.2 sí tienen nodos de temperatura
+          propios en el espesor y responden de forma dinámica. La envolvente exterior sigue por el método
+          de admitancia con factor de decremento y desfase.</li>
+        <li style="margin-bottom:7px"><strong style="color:var(--text)">La masa con nodo ya recibe sol, pero
+          quedan dos huecos.</strong> Desde v13.3 el sol que entra por los huecos se deposita sobre las
+          particiones con nodo y las calienta con retardo real, de modo que un muro Trombe <em>no
+          ventilado</em> se puede simular. Lo que falta: la <b>cámara</b> entre el vidrio y el muro no es un
+          volumen de aire propio —el muro intercambia directamente con el aire de la zona—, así que un
+          Trombe <em>ventilado</em> por termosifón no está. Las particiones compartidas entre zonas ya
+          tienen nodo desde v13.4.</li>
         <li style="margin-bottom:7px"><strong style="color:var(--text)">La radiación transmitida al interior se traza,
           pero solo el primer rebote.</strong> Desde v13.1 el haz directo que entra por cada hueco se traza
           con el BVH y se deposita sobre la superficie que golpea; la difusa transmitida se reparte por
@@ -30833,6 +32168,91 @@ function mostrarAcercaDe(){
       Esto asegura estabilidad numérica con paso de 20 min ante eventos súbitos (apertura de ventanas, encendido
       de iluminación).
       <br><br>
+      <strong>Masa de las particiones internas (v13.2).</strong> Una partición interior no entra por el
+      término de admitancia, como el resto: se discretiza en una <em>cadena de nodos RC en el espesor</em>,
+      con temperatura propia. Cada capa se parte en rebanadas de espesor ≤ δ/3, siendo δ la profundidad
+      de penetración diaria de su material, con topes de 10 rebanadas por capa y 16 en total; la
+      capacidad de cada nodo es ρ·cp·Δe completa. El acoplamiento con el aire de la zona se resuelve por
+      <em>condensación estática</em>, de modo que el sistema que ve el solucionador sigue siendo de N×N
+      zonas: el resultado es idéntico al de resolver el sistema ampliado, con coste lineal en el número
+      de nodos en vez de cúbico.
+      <br><br>
+      El motivo de fondo es que la admitancia <em>Y</em> está definida con la cara opuesta a temperatura
+      constante, así que aplicarla a una partición interior la acoplaba a un depósito isotermo que no
+      existe. Para un tabique de yeso de 13 mm eso daba <em>Y</em> = 4,5 W/m²K —prácticamente su propia
+      <em>U</em>— cuando su admitancia efectiva real, con las dos caras al mismo aire, es 0,85: el modelo
+      le atribuía un sumidero de calor inventado. Con nodo, la partición almacena y devuelve, y lo hace
+      con retardo.
+      <br><br>
+      Contrastado contra una implementación independiente de la ISO 13786 excitando con senoide de 24 h,
+      al paso temporal por defecto de BioSim: admitancia <span style="font-family:var(--font-mono);font-size:.94em;color:var(--accent2)">±1,6 %</span>, desfase
+      <span style="font-family:var(--font-mono);font-size:.94em;color:var(--accent2)">±0,36 h</span>, admitancia efectiva con las dos caras al mismo aire
+      <span style="font-family:var(--font-mono);font-size:.94em;color:var(--accent2)">±3,1 %</span> frente al valor analítico de dos semi-muros con el plano
+      central adiabático. La energía se conserva de forma exacta: sobre un año completo, lo que la zona
+      entrega a la masa iguala la variación de su energía interna con un residuo del
+      <span style="font-family:var(--font-mono);font-size:.94em;color:var(--accent2)">0,00000 %</span>.
+      <br><br>
+      Por defecto intercambia <b>una cara</b>, con el extremo opuesto adiabático. Si la partición divide
+      el interior de la zona, sus dos caras dan al mismo aire y lo correcto son dos; es un interruptor en
+      el código, y no es un matiz: duplica la superficie de intercambio con la masa y sobre un modelo de
+      prueba vale 5,4 °C de pico.
+      <br><br>
+      <strong>Particiones compartidas (v13.4).</strong> Una partición entre dos zonas se resuelve como
+      <em>un único elemento</em> con las condiciones de contorno de las dos, no como dos superficies
+      independientes: una sola cadena de nodos con una conductancia de cara hacia cada zona. La
+      eliminación de los nodos sigue siendo exacta —complemento de Schur— y produce términos cruzados en
+      la matriz de zonas, de modo que el calor que una zona mete en el muro aparece en la otra con el
+      retardo que le corresponde. La orientación la fija una convención: la zona propia ve la última capa
+      y la vecina la primera, que es la que ya usaba BioSim en el acoplamiento interzonal.
+      <br><br>
+      Autocomprobación de la condensación: por reciprocidad debe cumplirse
+      <span style="font-family:var(--font-mono);font-size:.94em;color:var(--accent2)">gA·SN[0] = gB·S0[n−1]</span>, y se cumple a precisión de máquina
+      (2·10⁻¹⁶) incluso con apilados asimétricos. Si el acoplamiento cruzado estuviera mal armado, esa
+      identidad fallaría.
+      <br><br>
+      <strong>El sol llega a la masa (v13.3).</strong> El trazado interior dice qué fracción de lo que
+      entra por cada hueco cae sobre cada superficie. De la parte que cae sobre una partición con nodo se
+      absorbe la absortancia α del acabado y el resto vuelve al aire —el proxy honesto de la reflexión
+      mientras no haya interreflexión—. De lo absorbido en la cara, la fracción que fluye hacia dentro del
+      muro no se inventa: con la superficie sin masa, resolver su balance da
+      ${CODE('q_al_muro = q_absorbido · Rsi / (Rsi + Δe/2λ)')}
+      que con la malla actual reparte 0,92 al muro en hormigón de 200 mm y 0,85 en ladrillo macizo del
+      mismo espesor —la fracción depende de Δe, no es una propiedad del material: ver el manual—. Y lo que
+      se lleva el muro <b>se descuenta del aire</b>: sin eso la energía entraría dos veces. El total que
+      entra a zona + masa no cambia; cambia el camino y, con él, <em>cuándo</em> llega.
+      <br><br>
+      Verificado sobre un año completo: la suma del intercambio convectivo más el aporte solar iguala la
+      variación de energía interna del muro con un residuo del
+      <span style="font-family:var(--font-mono);font-size:.94em;color:var(--accent2)">0,000155 %</span>. Y el comportamiento es el que debe ser: de día la cara
+      queda por debajo del aire porque absorbe, de noche por encima porque cede —hasta 2,5 K sobre el aire
+      en el caso medido—, y el máximo del centro del muro llega <b>5,6 h después</b> que el del aire.
+      <br><br>
+      El panel de resultados guarda, para cada partición con nodo, la temperatura horaria de la
+      <b>cara</b> expuesta y la del <b>centro</b> del muro, que es lo que hay que mirar para leer un muro
+      Trombe: cuánto se calienta la cara y con cuántas horas de retardo llega al interior.
+      <br><br>
+      <strong>Cómo se modela un muro Trombe.</strong> El acristalamiento, como superficie exterior. El muro
+      másico detrás, como <em>partición interior</em> de la zona —no como exterior—: así no recibe
+      temperatura sol-aire ni viento, que es correcto porque está detrás del vidrio, y en cambio recibe por
+      trazado el sol que cruza el cristal. Lo que queda fuera del modelo es la <b>cámara</b>: el muro
+      intercambia directamente con el aire de la zona, sin un volumen de aire intermedio. Eso equivale a un
+      Trombe <em>no ventilado</em> con la cámara contabilizada dentro del local. Un Trombe ventilado por
+      termosifón necesitaría además un nodo de aire para la cámara y un caudal por flotación, que no está.
+      <br><br>
+      <strong>Integrador de la cadena (v13.4).</strong> Las cadenas de nodos se integran por el
+      <em>método θ</em>: θ = 1 es Euler implícito, θ = 0,5 es Crank-Nicolson. Se adopta θ = 2/3. El motivo
+      es que el error que quedaba frente a la ISO 13786 no era la discretización espacial sino el paso
+      temporal —añadir nodos no lo bajaba, reducir Δt sí, proporcionalmente—. Con θ = 2/3 el error de la
+      transmitancia periódica baja de 16,6 % a 11,2 %, el del desfase de 0,62 a 0,36 h y el de la
+      admitancia de 1,6 % a 1,2 %, sin ninguna oscilación ante un escalón. Subir los sub-pasos por hora de
+      3 a 6 reduce el resto a la mitad otra vez.
+      <br><br>
+      Se probó el método «hopscotch» que usa ApacheSim —paso explícito e implícito a nodos alternos, sin
+      resolver ningún sistema— y <b>no sirve con esta discretización</b>: su barrida explícita exige
+      Δt &lt; 2C/ΣG en cada nodo, y un panel sándwich con chapas de 1 mm pide 274 s frente a los 1.200 de
+      BioSim. ApacheSim puede usarlo porque coloca los nodos según el número de Fourier <em>para su paso
+      temporal</em>; aquí el reparto lo manda la profundidad de penetración diaria, que es otro criterio.
+      <br><br>
       <strong>Estabilización inicial (spin-up).</strong> Antes de calcular el año, BioSim recorre repetidamente la
       semana que <em>precede</em> al periodo simulado —en un año tipo cíclico, la última semana del archivo— hasta
       que la temperatura media de cada zona deja de cambiar más de 0,4 °C entre ciclos, con un mínimo de 2 y un
@@ -30894,6 +32314,26 @@ function mostrarAcercaDe(){
     `)}
 
     ${SECCION('🌱 Contacto con el Terreno — ISO 13370', `
+      <strong>Cuidado con la clasificación (v13.6).</strong> Para que un piso intercambie con el terreno no
+      basta la etiqueta: tiene que estar clasificado como <b>exterior</b>. Son dos interruptores distintos
+      —la clasificación decide si se ejecuta la física de terreno, la etiqueta decide contra qué— y un piso
+      clasificado como «interior» no intercambia con el terreno ni aparece en el balance: solo aporta
+      inercia, con la cara inferior adiabática. Es coherente, y casi nunca es lo que se quería. Desde la
+      v13.6 el registro lo avisa al cargar y nombra las superficies afectadas.
+      <br><br>
+      <strong>Terreno y entrepiso son partidas distintas del balance (v13.5).</strong> Solo cuenta como
+      intercambio con el terreno una superficie que de verdad lo toca. Lo demás —losas de entrepiso, pisos
+      elevados sobre un vacío o sobre un espacio no climatizado— aparece en el balance, en el informe, en
+      las gráficas de reparto y en el CSV como <b>Entrepisos</b>. Antes todo lo horizontal hacia abajo caía
+      en la misma partida, rotulada «Terreno», y una losa de entrepiso figuraba como pérdida «contra el
+      suelo» sin tocar el suelo.
+      <br><br>
+      Quién decide: la función <span style="font-family:var(--font-mono);font-size:.94em;color:var(--accent2)">esPisoEnTerreno()</span>, no la etiqueta a secas. Por
+      defecto manda la etiqueta —«Piso (contacto con terreno)» sí, «Losa (entrepiso)» no— y la casilla del
+      panel de propiedades manda sobre ella. Así, un piso elevado marcado como no apoyado cuenta como
+      entrepiso, y una losa que el usuario marca apoyada cuenta como terreno.
+      <br><br>
+      
       Los pisos en contacto con el terreno se calculan según el método simplificado de
       <strong>ISO 13370:2017</strong>. Se obtiene una transmitancia efectiva U<sub>iso</sub> que combina la
       resistencia constructiva del piso con la del suelo (λ_terreno = 1.5 W/mK por defecto), un parámetro
