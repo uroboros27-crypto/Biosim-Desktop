@@ -250,6 +250,87 @@ ipcMain.handle('biosim:abrir', async (evt) => {
   }
 });
 
+// ══════════════════════════════════════════════════════════════════════
+//  v13.1 — Informes a PDF con nombre de archivo
+//
+//  La página montaba cada informe en una ventana emergente
+//  (`window.open('')` + `document.write`) y llamaba a `print()`. El
+//  documento llevaba su `<title>` correcto, pero el diálogo «Guardar como
+//  PDF» aparecía con el campo de nombre VACÍO: la ventana emergente es un
+//  documento `about:blank` y Chromium no deriva de su título el nombre del
+//  archivo. En un navegador normal sí lo hace, y por eso el fallo solo se
+//  veía dentro de la aplicación de escritorio.
+//
+//  Aquí el informe llega como HTML, se imprime con `printToPDF` y el
+//  diálogo de guardado se abre con el nombre del análisis ya puesto.
+//
+//  El documento se escribe a un temporal y se carga con file:// en vez de
+//  pasarlo como data: URL, porque el informe de radiación incrusta una
+//  captura del visor 3D y son megabytes. El temporal se borra siempre.
+// ══════════════════════════════════════════════════════════════════════
+const FILTRO_PDF = [{ name: 'Documento PDF', extensions: ['pdf'] }];
+
+function nombrePdfSeguro(n) {
+  const base = String(n || 'Informe BioSim')
+    .replace(/[\\/:*?"<>|\r\n\t]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/[. ]+$/, '')
+    .slice(0, 120);
+  return (base || 'Informe BioSim') + '.pdf';
+}
+
+ipcMain.handle('biosim:imprimirPDF', async (evt, { html, nombre }) => {
+  let tmpHtml = null;
+  let vent = null;
+  try {
+    if (typeof html !== 'string' || !html.length) {
+      return { ok: false, error: 'Documento de informe vacío.' };
+    }
+    const padre = BrowserWindow.fromWebContents(evt.sender);
+
+    tmpHtml = path.join(app.getPath('temp'),
+      'biosim-informe-' + process.pid + '-' + Date.now() + '.html');
+    fs.writeFileSync(tmpHtml, html, 'utf8');
+
+    vent = new BrowserWindow({
+      show: false,
+      width: 1100,
+      height: 1400,
+      webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true }
+    });
+    await vent.loadFile(tmpHtml);
+    // Margen para que Chart.js y los SVG acaben de maquetar. La página ya
+    // espera 600–800 ms antes de imprimir por el mismo motivo.
+    await new Promise((r) => setTimeout(r, 500));
+
+    const pdf = await vent.webContents.printToPDF({
+      printBackground: true,    // el falso color de radiación DEBE salir impreso
+      preferCSSPageSize: true,  // cada informe declara su propio @page
+      margins: { marginType: 'default' }
+    });
+
+    const r = await dialog.showSaveDialog(padre, {
+      title: 'Guardar informe en PDF',
+      defaultPath: nombrePdfSeguro(nombre),
+      filters: FILTRO_PDF,
+      properties: ['createDirectory', 'showOverwriteConfirmation']
+    });
+    if (r.canceled || !r.filePath) return { ok: false, cancelado: true };
+
+    const ruta = /\.pdf$/i.test(r.filePath) ? r.filePath : r.filePath + '.pdf';
+    const tmp = ruta + '.tmp';
+    fs.writeFileSync(tmp, pdf);
+    fs.renameSync(tmp, ruta);
+    return { ok: true, ruta, nombre: path.basename(ruta) };
+  } catch (err) {
+    return { ok: false, error: err.message };
+  } finally {
+    try { if (vent && !vent.isDestroyed()) vent.destroy(); } catch (e) { /* nada */ }
+    try { if (tmpHtml) fs.unlinkSync(tmpHtml); } catch (e) { /* nada */ }
+  }
+});
+
 ipcMain.handle('biosim:diagnostico', () => {
   const gpu = app.getGPUFeatureStatus ? app.getGPUFeatureStatus() : {};
   return {

@@ -41,6 +41,20 @@ contextBridge.exposeInMainWorld('biosimFS', {
   // → { ok:true, ruta, nombre, texto } | { ok:false, cancelado:true } | { ok:false, error }
   abrir: () => ipcRenderer.invoke('biosim:abrir'),
 
+  // v13.1 — Imprime un informe a PDF desde el proceso principal.
+  //
+  // Hace falta porque la ventana emergente que usaba la página es un
+  // documento `about:blank`, y Chromium no deduce de su título el nombre
+  // del archivo: el diálogo «Guardar como PDF» salía con el campo vacío.
+  // Aquí el nombre lo propone el proceso principal, que sí puede.
+  //
+  // `html` es el documento completo del informe; `nombre` el del análisis,
+  // ya saneado por la página. No se expone ninguna ruta: la elige el
+  // usuario en el diálogo del sistema.
+  // → { ok:true, ruta, nombre } | { ok:false, cancelado:true } | { ok:false, error }
+  imprimirPDF: (html, nombre) =>
+    ipcRenderer.invoke('biosim:imprimirPDF', { html, nombre }),
+
   // Estado de GPU/WebGL y rutas. Sustituye al «Diagnóstico» que vivía en
   // el menú nativo, ahora accesible desde el menú Ayuda de la propia app.
   diagnostico: () => ipcRenderer.invoke('biosim:diagnostico')

@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>BioSim v13.0</title>
+<title>BioSim v13.1</title>
 <!-- Icono de la aplicación, embebido como data URI para mantener el
      archivo 100% autocontenido: sin él, el navegador pediría /favicon.ico
      al servidor y en modo file:// dejaría un 404 en la consola. -->
@@ -4146,7 +4146,7 @@ canvas#cv{display:block;}
 
 <!-- TOPBAR -->
 <div id="topbar">
-  <div class="logo">BIO<em>SIM</em> <span style="font-size:.6rem;color:var(--text3);font-weight:400">v13.0</span></div>
+  <div class="logo">BIO<em>SIM</em> <span style="font-size:.6rem;color:var(--text3);font-weight:400">v13.1</span></div>
   <div class="menu-item" id="menuArchivo" onclick="toggleMenuArchivo(event)">Archivo
     <div class="menu-dropdown">
       <a onclick="guardarProyecto()" style="font-weight:700" title="Sobrescribe el archivo del proyecto sin preguntar. La primera vez pide dónde guardarlo.">💾 Guardar proyecto <span style="float:right;opacity:.55;font-weight:400">Ctrl+S</span></a>
@@ -5061,7 +5061,7 @@ canvas#cv{display:block;}
             Cielo Perez
           </label>
           <button class="btn btn-g btn-xs" onclick="resetRadColormap()" title="Restaurar colores originales">↺</button>
-          <button class="btn btn-g btn-xs" id="bRadPdfBtn" onclick="exportTabPDF('bRad','Radiación Solar Incidente — BioSim')">⬇ PDF</button>
+          <button class="btn btn-g btn-xs" id="bRadPdfBtn" onclick="exportTabPDF('bRad','Radiación Solar Incidente')">⬇ PDF</button>
 
           <span id="radStatus" style="font-size:.56rem;color:var(--text3);font-family:var(--font-mono);margin-left:auto"></span>
         </div><!--/radToolbar-->
@@ -5676,7 +5676,7 @@ canvas#cv{display:block;}
     </div>
   </div>
 </div>
-<div id="log"><span style="font-size:.6rem;color:var(--text3);flex-shrink:0">▶</span><div id="logTxt">BioSim v13.0 — listo · Fusión v6.8 (offline + BVH + contraventanas + confort) con v6.3: sombra parcial multipunto sobre BVH, corrección del NORTE en sombras/radiación, paneles colapsables (clic en divisores) y bootstrap reparado.</div></div>
+<div id="log"><span style="font-size:.6rem;color:var(--text3);flex-shrink:0">▶</span><div id="logTxt">BioSim v13.1 — listo · Fusión v6.8 (offline + BVH + contraventanas + confort) con v6.3: sombra parcial multipunto sobre BVH, corrección del NORTE en sombras/radiación, paneles colapsables (clic en divisores) y bootstrap reparado.</div></div>
 
 <!-- PROGRESS -->
 <div id="simProg" class="h">
@@ -19260,7 +19260,7 @@ function _rayHitsBox(ray, min, max, tmin, tmax){
 function _bvhClosestHit(bvh, origin, dir, near, far, excludeSid){
   if(!bvh || !bvh.root) return null;
   _bvhRay.origin.copy(origin); _bvhRay.direction.copy(dir);
-  let best=far, bestGlz=false, found=false;
+  let best=far, bestGlz=false, bestSid=null, found=false;
   const stack=[bvh.root];
   while(stack.length){
     const node=stack.pop();
@@ -19270,14 +19270,17 @@ function _bvhClosestHit(bvh, origin, dir, near, far, excludeSid){
         if(t.sid===excludeSid) continue;
         if(_bvhRay.intersectTriangle(t.a,t.b,t.c,false,_bvhPt)){
           const d=_bvhPt.distanceTo(origin);   // dir unitaria ⇒ d = distancia paramétrica
-          if(d>=near && d<best){ best=d; bestGlz=t.glz; found=true; }
+          // v13.1: además de la distancia se retiene QUÉ superficie se
+          // golpea. El triángulo ya traía su `sid`; antes se descartaba.
+          // Es lo que permite al trazado interior saber dónde cae el sol.
+          if(d>=near && d<best){ best=d; bestGlz=t.glz; bestSid=t.sid; found=true; }
         }
       }
     } else {
       stack.push(node.left); stack.push(node.right);
     }
   }
-  return found ? { glz:bestGlz, dist:best } : null;
+  return found ? { glz:bestGlz, dist:best, sid:bestSid } : null;
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -25275,8 +25278,9 @@ function exportarHVACPDF(){
       <td class="n h">${x.hCal} / ${x.hRef}</td>
     </tr>`).join('');
 
-  const w = window.open('','_blank');
-  if(!w){ log('No se pudo abrir la ventana del informe. Permite las ventanas emergentes.','warn'); return; }
+  const w = _docImpresion('Estimación de cargas HVAC'
+    + ((typeof _alcanceInforme === 'function' && typeof _zonaFiltro !== 'undefined' && _zonaFiltro)
+        ? ' — ' + _alcanceInforme(true) : ''));
   const sitio = epwMeta ? `${epwMeta.city || epwMeta.name || 'EPW'} · ${epwAlt||0} m` : 'sin clima';
 
   w.document.write(`<!DOCTYPE html><html lang="es"><head><meta charset="utf-8">
@@ -27429,6 +27433,88 @@ function _chartsToSVG(rootEl){
   return map;
 }
 
+
+// ══════════════════════════════════════════════════════════════════════
+//  v13.1 · EXPORTACIÓN A PDF CON NOMBRE DE ARCHIVO
+//
+//  El problema. Los cuatro informes imprimibles se montaban con
+//  `window.open('', '_blank')` + `document.write(...)` + `print()`. El
+//  documento SÍ llevaba su `<title>` correcto —se comprobó capturando lo
+//  que se escribe en los seis informes—, pero dentro de la aplicación de
+//  escritorio el diálogo «Guardar como PDF» aparecía con el campo de
+//  nombre VACÍO. La causa no es el título: es que la ventana emergente es
+//  un documento `about:blank`, y Chromium no deduce el nombre del archivo
+//  del título en ese caso. En un navegador normal sí funcionaba, y de ahí
+//  venían los PDF con nombre de versiones anteriores.
+//
+//  La solución. En la aplicación de escritorio la impresión pasa por el
+//  proceso principal: este recibe el HTML del informe, lo imprime con
+//  `printToPDF` y abre el diálogo de guardado con el nombre del análisis
+//  ya puesto. En navegador se mantiene la ventana emergente de siempre,
+//  ahora con el título asignado también por JavaScript.
+//
+//  Si la ruta del proceso principal falla por cualquier motivo, se cae a
+//  la ventana emergente: el peor caso es el comportamiento anterior, no
+//  quedarse sin exportar.
+// ══════════════════════════════════════════════════════════════════════
+
+// Nombre de archivo admisible en Windows, macOS y Linux a la vez.
+function _nombreArchivoPDF(n){
+  const base = String(n || 'Informe BioSim')
+    .replace(/\s+—\s+BioSim\s*$/i, '')     // el sufijo de la app no aporta al nombre
+    .replace(/[\\/:*?"<>|]+/g, ' ')         // prohibidos en Windows
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/[\u2014\u2013]/g, '-')        // raya y semirraya → guion
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/[. ]+$/, '')                  // Windows no admite punto ni espacio final
+    .slice(0, 120);
+  return base || 'Informe BioSim';
+}
+
+async function _imprimirDocumento(html, nombreAnalisis){
+  const nombre = _nombreArchivoPDF(nombreAnalisis);
+  // ── Aplicación de escritorio ──
+  if(window.biosimFS && typeof window.biosimFS.imprimirPDF === 'function'){
+    try{
+      const r = await window.biosimFS.imprimirPDF(html, nombre);
+      if(r && r.ok){ log(`PDF guardado: ${r.nombre}`, 'ok'); return true; }
+      if(r && r.cancelado) return true;       // cancelado a propósito: no insistir
+      log(`No se pudo imprimir desde el proceso principal (${(r && r.error) || 'motivo desconocido'}). `
+        + 'Se abre la ventana de impresión.', 'warn');
+    }catch(e){
+      log('No se pudo imprimir desde el proceso principal. Se abre la ventana de impresión.', 'warn');
+    }
+  }
+  // ── Navegador, o repliegue ──
+  const w = window.open('', '_blank');
+  if(!w){ log('No se pudo abrir la ventana del informe. Permite las ventanas emergentes.', 'warn'); return false; }
+  w.document.write(html);
+  w.document.close();
+  // El navegador propone el nombre a partir del título del documento.
+  try{ w.document.title = nombre; }catch(e){}
+  setTimeout(()=>{ try{ w.focus(); w.print(); }catch(e){} }, 600);
+  return true;
+}
+
+// Sustituto de `window.open` para los informes imprimibles. Acumula lo que
+// se le escribe y, al llamar a print(), encamina el documento completo.
+// Así las plantillas de los cuatro informes no cambian ni una línea.
+function _docImpresion(nombreAnalisis){
+  let buf = '', nom = nombreAnalisis;
+  const doc = {
+    write(t){ buf += t; },
+    close(){},
+    get title(){ return nom; },
+    set title(v){ if(v) nom = v; }
+  };
+  return {
+    document: doc,
+    focus(){}, close(){},
+    print(){ _imprimirDocumento(buf, nom); }
+  };
+}
+
 function exportTabPDF(tabId, title){
   // Capture the Chart.js canvas as an image first if in bChart/bConf/bRad
   const el = document.getElementById(tabId);
@@ -27499,8 +27585,9 @@ function exportTabPDF(tabId, title){
     } catch(e){ console.warn('No se pudo capturar el canvas 3D:', e); }
   }
 
-  const win = window.open('','_blank');
-  if(!win){ alert('No se pudo abrir la ventana del informe. Permite las ventanas emergentes.'); return; }
+  // v13.1: el documento se acumula y se encamina en print() — en escritorio
+  // va al proceso principal, que propone el nombre del análisis.
+  const win = _docImpresion(title);
   let body = el.innerHTML;
 
   // v12.2 — La pestaña de radiación arrastraba al informe su barra de
@@ -27675,8 +27762,9 @@ function exportarInformePDF(){
 
   const body=clone.innerHTML;
 
-  const win=window.open('','_blank');
-  if(!win){ alert('Activa las ventanas emergentes para exportar el PDF.'); return; }
+  const win = _docImpresion('Informe Bioclimático'
+    + ((typeof _alcanceInforme === 'function' && typeof _zonaFiltro !== 'undefined' && _zonaFiltro)
+        ? ' — ' + _alcanceInforme(true) : ''));
 
   win.document.write(`<!DOCTYPE html>
 <html lang="es">
@@ -27824,7 +27912,7 @@ img{
   <h1>INFORME DE BALANCE ENERGÉTICO</h1>
   ${body}
   <div class="rpt-footer">
-    Generado: ${new Date().toLocaleString('es')} &nbsp;·&nbsp; Método: CIBSE Admittance Guide A (2015) &nbsp;·&nbsp; BioSim v13.0
+    Generado: ${new Date().toLocaleString('es')} &nbsp;·&nbsp; Método: CIBSE Admittance Guide A (2015) &nbsp;·&nbsp; BioSim v13.1
   </div>
 </div>
 <script>
@@ -28371,6 +28459,10 @@ async function calcularRadiacion(){
   // Coste: 365×4 float32 = 5,8 kB por superficie.
   extSurfs.forEach(s => _radResults.set(s.id, {
     annual:0, dir_ann:0, dif_ann:0, ref_ann:0,
+    // v13.1 — energía solar que llega a esta superficie POR DENTRO, a
+    // través de los acristalamientos. Se acumula en Wh y al final se pasa
+    // a kWh/m² de la propia superficie receptora.
+    int_ann:0, int_mo:new Float32Array(12), int_da:new Float32Array(365),
     monthly:  new Float32Array(12),
     dir_mo:   new Float32Array(12),
     dif_mo:   new Float32Array(12),
@@ -28380,6 +28472,171 @@ async function calcularRadiacion(){
     dif_da:   new Float32Array(365),
     ref_da:   new Float32Array(365),
   }));
+
+  // ══════════════════════════════════════════════════════════════════════
+  //  v13.1 · TRAZADO INTERIOR DE PRIMER REBOTE
+  //
+  //  Sustituye al reparto fijo 60/40 (60 % a pisos, 40 % a particiones
+  //  interiores, uniforme por m² dentro de cada grupo). Aquel reparto tenía
+  //  tres defectos demostrables:
+  //
+  //    · era CIEGO AL ÁREA. En el modelo ESTRATEGIAS las particiones
+  //      interiores salían con 111 kWh/m² y el piso con 88: más irradiancia
+  //      en las paredes que en el suelo, que es físicamente al revés. El
+  //      40 % se dividía entre 37,6 m² de pared y el 60 % entre 70,7 m² de
+  //      piso. Con otra proporción de áreas el resultado se invertía sin
+  //      que nada físico hubiera cambiado.
+  //    · era CIEGO A LA GEOMETRÍA. Mover o reorientar la ventana no cambiaba
+  //      nada. Un hueco a sur bajo y una claraboya repartían igual.
+  //    · SE RENDÍA cuando el modelo no tenía ni piso ni partición interior
+  //      —el caso de las aulas, que son cascarones—: entonces no repartía
+  //      nada y la energía transmitida no aparecía en ninguna superficie.
+  //
+  //  Ahora:
+  //    · el HAZ DIRECTO se traza. Desde cada sensor del hueco sale un rayo
+  //      en la dirección de propagación del sol (−sunDir) y la primera
+  //      superficie que golpea recibe la energía. El sol cae donde cae, hora
+  //      a hora, y la mancha se desplaza por el día y por el año.
+  //    · la DIFUSA TRANSMITIDA (difusa de cielo + reflejada de suelo que
+  //      cruzan el vidrio) no forma mancha: llega de todo el hemisferio. Se
+  //      reparte por FACTORES DE VISTA medidos una sola vez, lanzando los
+  //      145 parches de Tregenza hacia dentro desde cada sensor del hueco y
+  //      pesándolos por coseno y ángulo sólido — la misma cuadratura que ya
+  //      usa el factor de vista al cielo.
+  //    · cualquier superficie puede recibir, incluida la cara interior de un
+  //      muro o de la cubierta. Ya no hay dos grupos privilegiados.
+  //
+  //  ALCANCE: PRIMER REBOTE. La energía se deposita donde el rayo llega
+  //  primero; no se vuelve a repartir por reflexión difusa entre superficies
+  //  interiores, porque BioSim no modela interreflexión en ningún sitio. Es
+  //  el término dominante, no el total.
+  //
+  //  NO CAMBIA NINGUNA TEMPERATURA, y conviene saberlo: el modelo térmico
+  //  tiene UN NODO por zona, así que toda la energía transmitida va al aire
+  //  de la zona sea cual sea la superficie sobre la que caiga. Medido: pasar
+  //  el reparto de 60/40 a 90/10 movía la máxima 0,0000 °C. Esto arregla el
+  //  MAPA, no el balance. Para que el punto de caída importe térmicamente
+  //  haría falta un nodo de temperatura por superficie, que es otro motor.
+  //
+  //  La energía repartida es exactamente la misma que antes
+  //  —I · SHGC · dirt · A, la que el balance térmico mete en la zona—, de
+  //  modo que las cifras siguen cuadrando con el informe. Lo único que
+  //  cambia es DÓNDE se deposita.
+  // ══════════════════════════════════════════════════════════════════════
+  // ── Receptoras: TODA superficie con malla de las zonas analizadas ────
+  //
+  // v13.1 — Las adiabáticas y las particiones compartidas no reciben
+  // radiación EXTERIOR, y por eso quedan fuera de `extSurfs`. Pero sí
+  // reciben la que entra por los huecos, y sin acumulador propio la energía
+  // trazada se perdía por el desagüe. Medido antes de añadirlas: −74 % en un
+  // aula cuyo cerramiento completo está marcado adiabático (las 6 caras) y
+  // −32 % en una vivienda con 10 particiones compartidas.
+  const _ACUM_VACIO = () => ({
+    annual:0, dir_ann:0, dif_ann:0, ref_ann:0,
+    monthly:new Float32Array(12), dir_mo:new Float32Array(12),
+    dif_mo:new Float32Array(12),  ref_mo:new Float32Array(12),
+    daily:new Float32Array(365),  dir_da:new Float32Array(365),
+    dif_da:new Float32Array(365), ref_da:new Float32Array(365),
+    int_ann:0, int_mo:new Float32Array(12), int_da:new Float32Array(365),
+    _soloInterior:true
+  });
+  surfaces.forEach(s => {
+    if(!s.mesh || !s.mesh.isMesh || !tzIds.has(s.zoneId)) return;
+    if(_radResults.has(s.id)) return;
+    _radResults.set(s.id, _ACUM_VACIO());
+  });
+
+  const _intVentanas = [];
+  let _intBVH = null, _intNoRecept = 0, _intFueraModelo = 0, _intCeldas = 0;
+  // Cuantización de la dirección solar para el caché, en grados. El haz cae
+  // donde cae por la DIRECCIÓN del sol; 2° es del orden del paso horario
+  // (el sol recorre 15°/h, y cada hora se evalúa en su punto medio).
+  const _INT_QUANT = 2;
+  {
+    const huecos = extSurfs.filter(s => _isGlazingSurf(s) && surfGeom.get(s.id));
+    if(huecos.length){
+      // Obstáculos del trazado interior: todas las superficies con malla de
+      // las zonas analizadas. El rayo tiene que poder chocar con la cara
+      // interior de un muro, con una partición compartida o con otro vidrio.
+      _intBVH = _buildShadowBVH(surfaces.filter(x => x.mesh && x.mesh.isMesh && tzIds.has(x.zoneId)));
+      // DENSIDAD. El presupuesto de sombreado (1–9 sensores) no sirve aquí:
+      // con cinco rayos el depósito se cuantiza sobre la superficie que esos
+      // cinco golpean, y una esquirla de 0,1 m² alcanzada por uno de ellos
+      // salía con 197 kWh/m² mientras el piso de 58 m² salía con 58. Para
+      // RESOLVER dónde cae la mancha hace falta otro orden de magnitud. Es
+      // asumible porque el reparto se cachea por dirección solar y no se
+      // vuelve a trazar cada hora.
+      const PTS_INT = A => Math.max(24, Math.min(400, Math.round(A * 40)));
+      const Y_ARRIBA = new THREE.Vector3(0, 1, 0);
+      const _q = new THREE.Quaternion();
+      const _dd = new THREE.Vector3();
+      const parches = _skyPatches();
+      huecos.forEach(s => {
+        const sg = surfGeom.get(s.id);
+        const cn = surfaceCentroidNormal(s);
+        if(!cn) return;
+        const dentro = sg.normal.clone().negate();
+        const pts = _shadowSamplePoints(s, { centroid: cn.centroid, normal: sg.normal },
+                                        PTS_INT(s.area))
+                      .map(p => p.clone().addScaledVector(dentro, 0.06));
+        // τ del hueco: el MISMO producto que mete el balance térmico en la
+        // zona (SHGC · ensuciamiento), para que la energía repartida coincida
+        // exactamente con la ganancia solar del informe. Lo que cambia es
+        // dónde se deposita, no cuánta hay.
+        const gl = (s.layers || []).find(l => { const m = getMat(l.matId); return m && m.cat === 'Vidrio'; });
+        const gm = gl ? getMat(gl.matId) : null;
+        const shgcH = (gm && gm.shgc != null) ? gm.shgc : (sg.shgc || 0.6);
+        const dirtH = (gm && gm.dirt != null) ? gm.dirt : 0.95;
+        // ── Factores de vista hacia el interior, para la difusa transmitida.
+        // Los 145 parches de Tregenza girados para que el cenit del
+        // hemisferio apunte hacia dentro del local, pesados por coseno y
+        // ángulo sólido: la misma cuadratura del factor de vista al cielo.
+        _q.setFromUnitVectors(Y_ARRIBA, dentro);
+        const vf = new Map();
+        let wTot = 0, wHit = 0;
+        for(const p of parches){
+          const w = p.dir.y * p.omega;          // peso coseno × ángulo sólido
+          if(w <= 0) continue;
+          _dd.copy(p.dir).applyQuaternion(_q).normalize();
+          for(const o of pts){
+            wTot += w;
+            const h = _bvhClosestHit(_intBVH, o, _dd, 0.05, 300, s.id);
+            if(h && h.sid){ vf.set(h.sid, (vf.get(h.sid) || 0) + w); wHit += w; }
+          }
+        }
+        if(wTot > 0) vf.forEach((w, k) => vf.set(k, w / wTot));
+        _intVentanas.push({
+          s, sg, pts, tau: shgcH * dirtH, vf,
+          escapadoDif: wTot > 0 ? (wTot - wHit) / wTot : 1,
+          cache: new Map()
+        });
+      });
+    }
+  }
+
+  // Reparto del haz directo para una dirección solar cuantizada. Se construye
+  // la primera vez que esa dirección aparece y se reutiliza el resto del año:
+  // el bucle horario queda en una consulta, no en un trazado.
+  const _intHaz = new THREE.Vector3();
+  function _intReparto(v, altQ, azQ){
+    const k = altQ + '|' + azQ;
+    let c = v.cache.get(k);
+    if(c) return c;
+    const dq = sunVector(altQ, azQ);
+    _intHaz.copy(dq).negate();                 // dirección de propagación
+    const acc = new Map();
+    let nHit = 0;
+    for(const o of v.pts){
+      const h = _bvhClosestHit(_intBVH, o, _intHaz, 0.05, 300, v.s.id);
+      if(h && h.sid){ acc.set(h.sid, (acc.get(h.sid) || 0) + 1); nHit++; }
+    }
+    const n = v.pts.length || 1;
+    c = { lista: [...acc.entries()].map(([sid, q]) => [sid, q / n]),
+          escapado: (n - nHit) / n };
+    v.cache.set(k, c);
+    _intCeldas++;
+    return c;
+  }
 
   // ── 8760-hour integration loop ───────────────────────────────────────
   let hr = 0;
@@ -28456,6 +28713,37 @@ async function calcularRadiacion(){
           }
         }
 
+        // ── v13.1 · el haz directo transmitido se TRAZA, no se reparte ──
+        // La MAGNITUD usa la dirección exacta del sol de esta hora, igual
+        // que la acumulación exterior, así que la energía total coincide al
+        // milímetro. Solo el REPARTO entre superficies se consulta en el
+        // caché por dirección cuantizada.
+        if(_intBVH){
+          const altQ = Math.round(sd.alt / _INT_QUANT) * _INT_QUANT;
+          const azQ  = Math.round((sd.az + northAngle) / _INT_QUANT) * _INT_QUANT;
+          for(const v of _intVentanas){
+            const cosInc = v.sg.normal.dot(sunDir);
+            if(cosInc <= 0) continue;                 // el sol no da en la cara exterior
+            const sfH = _shadowCache ? (_shadowCache.get(v.s.id)?.[hr] ?? 1) : 1;
+            const Idir = DNI * cosInc * sfH;
+            if(Idir <= 0) continue;
+            const Wtot = Idir * v.tau * v.s.area;     // W transmitidos directos
+            const rep  = _intReparto(v, altQ, azQ);
+            for(const [sid, frac] of rep.lista){
+              const r = _radResults.get(sid);
+              const W = Wtot * frac;
+              if(r && r.int_mo){
+                r.int_ann        += W;
+                r.int_mo[mo]     += W;
+                r.int_da[dayIdx] += W;
+              } else {
+                _intNoRecept += W;        // superficie sin acumulador (no debería pasar)
+              }
+            }
+            if(rep.escapado > 0) _intFueraModelo += Wtot * rep.escapado;
+          }
+        }
+
         // Yield to browser every 500 hours to prevent tab freeze
         if(hr % 500 === 0){
           setStatus(`Calculando… ${Math.round(hr/87.6)}%`);
@@ -28477,6 +28765,28 @@ async function calcularRadiacion(){
   }
 
   // ── Convert Wh → kWh ────────────────────────────────────────────────
+  // ── v13.1 · difusa transmitida, repartida por factores de vista ──────
+  // La difusa de cielo y la reflejada de suelo que cruzan el vidrio no
+  // forman mancha: entran desde todo el hemisferio. Se reparten con los
+  // factores de vista hacia dentro medidos antes del bucle. Se hace AQUÍ,
+  // con todo todavía en Wh, para que la normalización de más abajo las
+  // trate igual que al resto.
+  for(const v of _intVentanas){
+    const rW = _radResults.get(v.s.id);
+    if(!rW) continue;
+    const f = v.tau * v.s.area;
+    v.vf.forEach((frac, sid) => {
+      const r = _radResults.get(sid);
+      if(!r || !r.int_mo){ _intNoRecept += (rW.dif_ann + rW.ref_ann) * f * frac; return; }
+      r.int_ann += (rW.dif_ann + rW.ref_ann) * f * frac;
+      for(let m = 0; m < 12; m++)  r.int_mo[m] += (rW.dif_mo[m] + rW.ref_mo[m]) * f * frac;
+      for(let d = 0; d < 365; d++) r.int_da[d] += (rW.dif_da[d] + rW.ref_da[d]) * f * frac;
+    });
+    // Lo que sale del modelo por el propio hueco o por otro: se contabiliza,
+    // no se tira en silencio. Es lo que delataba las fugas del primer intento.
+    _intFueraModelo += (rW.dif_ann + rW.ref_ann) * f * v.escapadoDif;
+  }
+
   for(const r of _radResults.values()){
     r.annual  /= 1000; r.dir_ann /= 1000;
     r.dif_ann /= 1000; r.ref_ann /= 1000;
@@ -28490,137 +28800,69 @@ async function calcularRadiacion(){
     }
   }
 
-  // ── Distribute transmitted solar through glazing onto interior receivers ──
-  // v4.6: la radiación que entra por una ventana NO solo cae en el piso;
-  // también ilumina paredes interiores que estén en el camino del sol o
-  // que sean iluminadas indirectamente por reflexiones múltiples. Repartimos
-  // la radiación transmitida sobre dos grupos:
-  //   1. Pisos (peso 0.6 — recibe la mayor parte por geometría)
-  //   2. Paredes/particiones interiores no-vidrio (peso 0.4 — reciben el
-  //      resto por reflexión múltiple en el espacio).
-  // Esta es una aproximación simplificada — el reparto exacto requeriría
-  // ray-tracing interior con BRDF, fuera del alcance del modelo CIBSE.
-  {
-    // v5.4: tanto 'piso' como 'losa' son receptores de radiación transmitida
-    // — son superficies horizontales dentro de la zona que reciben el sol
-    // que entra por ventanas.
-    const pisoSurfsRad = extSurfs.filter(s => {
-      const tag = s.tag || autoTag(s);
-      return tag === 'piso' || tag === 'losa';
-    });
-    // Paredes/particiones interiores que pueden recibir radiación transmitida
-    // (excluimos vidrios, pisos, losas, ventanas y adiabáticas)
-    const intReceivers = extSurfs.filter(s => {
-      const tag = s.tag || autoTag(s);
-      if(tag === 'piso' || tag === 'losa' || tag === 'ventana' || tag === 'claraboya') return false;
-      if(tag === 'adiabática') return false;
-      // Particiones interiores (no exteriores y no compartidas con otra zona)
-      return !s.exterior && s.partition !== 'shared';
-    });
-    if(pisoSurfsRad.length > 0 || intReceivers.length > 0){
-      const pisoAreaRad = pisoSurfsRad.reduce((a,s) => a + s.area, 0);
-      const intArea = intReceivers.reduce((a,s) => a + s.area, 0);
-      // Find all glazed surfaces (ventana, claraboya, or glass material layers)
-      const glazSurfsRad = extSurfs.filter(s => {
-        const tag = s.tag || autoTag(s);
-        if(tag === 'ventana' || tag === 'claraboya') return true;
-        if(s.layers && s.layers.some(l => { const m = getMat(l.matId); return m && m.cat === 'Vidrio'; })) return true;
-        return false;
-      });
-      if(glazSurfsRad.length > 0){
-        // Annual transmitted energy through all glazing [kWh/yr total]
-        let transTot_ann = 0;
-        const transMo = new Float32Array(12);
-        const transDa = new Float32Array(365);
-        glazSurfsRad.forEach(vs => {
-          const rV = _radResults.get(vs.id);
-          if(!rV) return;
-          const glassLayer = (vs.layers||[]).find(l => { const m = getMat(l.matId); return m && m.cat === 'Vidrio'; });
-          const gm = glassLayer ? getMat(glassLayer.matId) : null;
-          const shgcV = (gm && gm.shgc != null) ? gm.shgc : (vs.shgc || vs._SHGC || 0.6);
-          const dirtV = (gm && gm.dirt != null) ? gm.dirt : 0.95;
-          transTot_ann += rV.annual * shgcV * dirtV * vs.area;
-          for(let m = 0; m < 12; m++){
-            transMo[m] += rV.monthly[m] * shgcV * dirtV * vs.area;
-          }
-          for(let d = 0; d < 365; d++){
-            transDa[d] += rV.daily[d] * shgcV * dirtV * vs.area;
-          }
-        });
-        // Calcular fracciones de reparto entre piso e interiores
-        // Si solo hay piso: 100% al piso. Si solo hay interior: 100% interior.
-        // Si hay ambos: ponderación 60/40 a favor del piso.
-        const hasPiso = pisoAreaRad > 0.01;
-        const hasInt  = intArea > 0.01;
-        let wPiso = 0, wInt = 0;
-        if(hasPiso && hasInt){ wPiso = 0.6; wInt = 0.4; }
-        else if(hasPiso){ wPiso = 1.0; }
-        else if(hasInt){ wInt = 1.0; }
-
-        if(wPiso > 0){
-          const floorAnn = transTot_ann * wPiso / pisoAreaRad;
-          const floorMo  = transMo.map(v => v * wPiso / pisoAreaRad);
-          const floorDa  = transDa.map(v => v * wPiso / pisoAreaRad);
-          pisoSurfsRad.forEach(s => {
-            const r = _radResults.get(s.id);
-            if(!r) return;
-            r.annual   = floorAnn;
-            r.dif_ann  = floorAnn;   // "transmitted diffuse" proxy
-            r.dir_ann  = 0;
-            r.ref_ann  = 0;
-            r._isFloorTransmitted = true;  // flag for table rendering
-            for(let m = 0; m < 12; m++){
-              r.monthly[m] = floorMo[m];
-              r.dif_mo[m]  = floorMo[m];
-              r.dir_mo[m]  = 0;
-              r.ref_mo[m]  = 0;
-            }
-            for(let d = 0; d < 365; d++){
-              r.daily[d]  = floorDa[d];
-              r.dif_da[d] = floorDa[d];
-              r.dir_da[d] = 0;
-              r.ref_da[d] = 0;
-            }
-          });
-        }
-        if(wInt > 0){
-          const intAnn = transTot_ann * wInt / intArea;
-          const intMo  = transMo.map(v => v * wInt / intArea);
-          const intDa  = transDa.map(v => v * wInt / intArea);
-          intReceivers.forEach(s => {
-            const r = _radResults.get(s.id);
-            if(!r) return;
-            r.annual   = intAnn;
-            r.dif_ann  = intAnn;
-            r.dir_ann  = 0;
-            r.ref_ann  = 0;
-            r._isInteriorReceiver = true;
-            for(let m = 0; m < 12; m++){
-              r.monthly[m] = intMo[m];
-              r.dif_mo[m]  = intMo[m];
-              r.dir_mo[m]  = 0;
-              r.ref_mo[m]  = 0;
-            }
-            for(let d = 0; d < 365; d++){
-              r.daily[d]  = intDa[d];
-              r.dif_da[d] = intDa[d];
-              r.dir_da[d] = 0;
-              r.ref_da[d] = 0;
-            }
-          });
-        }
-        const desc = [
-          wPiso > 0 ? `${pisoSurfsRad.length} piso(s) (${(wPiso*100).toFixed(0)}%)` : '',
-          wInt  > 0 ? `${intReceivers.length} partición(es) interior(es) (${(wInt*100).toFixed(0)}%)` : ''
-        ].filter(Boolean).join(' + ');
-        log(`Radiación transmitida (${transTot_ann.toFixed(0)} kWh/año a través de ${glazSurfsRad.length} acristalamiento(s)) repartida en: ${desc}`, 'ok');
-      }
-    }
+  // ── v13.1 · la radiación interior pasa a kWh/m² de la receptora ──────
+  // Hasta aquí int_* está en Wh de ENERGÍA; el resto de las series ya está
+  // en kWh/m². Se divide por mil y por el área de la superficie que recibe,
+  // y se suma al total que muestra la tabla. Se declara dentro de la
+  // componente difusa, como hacía el reparto anterior, para que las
+  // columnas de la tabla sigan sumando el total de la fila.
+  let _intTotal = 0, _intNsup = 0;
+  for(const [sid, r] of _radResults){
+    if(!r.int_ann || r.int_ann <= 0) continue;
+    const sObj = surfaces.find(x => x.id === sid);
+    const A = (sObj && sObj.area > 0.01) ? sObj.area : 1;
+    _intTotal += r.int_ann / 1000;
+    _intNsup++;
+    r.int_ann /= 1000 * A;
+    for(let m = 0; m < 12; m++)  r.int_mo[m] /= 1000 * A;
+    for(let d = 0; d < 365; d++) r.int_da[d] /= 1000 * A;
+    const tagR = sObj ? (sObj.tag || autoTag(sObj)) : '';
+    // Se conservan las dos banderas que ya usaba la tabla, para que el
+    // resaltado y los rótulos «☀→piso» / «☀→int» sigan funcionando.
+    if(tagR === 'piso' || tagR === 'losa') r._isFloorTransmitted = true;
+    else                                   r._isInteriorReceiver = true;
+    r.annual  += r.int_ann;
+    r.dif_ann += r.int_ann;
+    for(let m = 0; m < 12; m++){  r.monthly[m] += r.int_mo[m]; r.dif_mo[m] += r.int_mo[m]; }
+    for(let d = 0; d < 365; d++){ r.daily[d]   += r.int_da[d]; r.dif_da[d] += r.int_da[d]; }
+  }
+  if(_intVentanas.length){
+    const fuera = _intFueraModelo / 1000, huerf = _intNoRecept / 1000;
+    const tot   = _intTotal + fuera + huerf;
+    const nSens = _intVentanas.reduce((a, v) => a + v.pts.length, 0);
+    window._radInterior = {
+      nVentanas: _intVentanas.length, nReceptoras: _intNsup,
+      kWhRepartidos: _intTotal, kWhFueraDelModelo: fuera, kWhSinReceptora: huerf,
+      kWhTransmitidoTotal: tot, nSensores: nSens, nCeldasSolares: _intCeldas,
+      cierrePct: tot > 0 ? 100 * (_intTotal + fuera + huerf) / tot : 100
+    };
+    log(`Trazado interior (primer rebote): ${_intTotal.toFixed(0)} de ${tot.toFixed(0)} kWh/año `
+      + `transmitidos por ${_intVentanas.length} hueco(s) se depositan sobre `
+      + `${_intNsup} superficie(s) — ${nSens} sensores, ${_intCeldas} direcciones solares cacheadas.`
+      + (fuera > 0.5 ? ` ${fuera.toFixed(0)} kWh (${(100*fuera/Math.max(tot,1e-9)).toFixed(0)} %) salen del modelo.` : ''),
+        fuera > 0.25 * Math.max(tot, 1e-9) ? 'warn' : 'ok');
   }
 
+  // ── El reparto fijo 60/40 se retiró en v13.1 ────────────────────────
+  //
+  // Hasta v13.0 este punto repartía la radiación transmitida por una regla
+  // constante: 60 % a pisos y losas, 40 % a particiones interiores, y dentro
+  // de cada grupo uniformemente por metro cuadrado. No se sustituye por otra
+  // regla: ahora el haz directo se traza con el BVH hora a hora y la difusa
+  // transmitida se reparte por factores de vista medidos, ambos más arriba.
+  //
+  // Lo que se gana: la posición y la orientación del hueco cambian el
+  // resultado; la mancha de sol se desplaza por el día y por el año; puede
+  // recibir cualquier superficie, no solo dos grupos privilegiados; y
+  // desaparece el artefacto de que una partición interior saliera con más
+  // irradiancia por m² que el piso solo porque tenía menos área.
+
   if(elBtn) elBtn.disabled = false;
-  const meanAnn = [..._radResults.values()].reduce((a,r) => a+r.annual, 0)
-                  / Math.max(_radResults.size, 1);
+  // v13.1: los acumuladores creados solo para recibir radiación interior
+  // (adiabáticas, compartidas) no cuentan en la media si no recibieron nada
+  // — si contaran, la media del estado bajaría al añadirlos.
+  const _conDato = [..._radResults.values()].filter(r => !r._soloInterior || r.int_ann > 0);
+  const meanAnn = _conDato.reduce((a,r) => a+r.annual, 0) / Math.max(_conDato.length, 1);
   setStatus(`✓ ${extSurfs.length} sup · ${meanAnn.toFixed(0)} kWh/m²`);
   log(`Radiación calculada: ${extSurfs.length} sup · media anual ${meanAnn.toFixed(0)} kWh/m² · ρ=${rho}` +
       (usarSVF ? ' · difusa corregida por obstrucción' : ' · difusa con hemisferio despejado'), 'ok');
@@ -28753,9 +28995,17 @@ function actualizarRadiacion(){
   const rho     = parseFloat(document.getElementById('radAlbedo')?.value ?? 0.2);
 
   // Surfaces with results
-  const extSurfs = surfaces.filter(s =>
-    s.exterior && s.mesh && s.mesh.geometry && _radResults.has(s.id)
-  );
+  // v13.1: además de las exteriores, cualquier superficie que haya RECIBIDO
+  // radiación por dentro. Antes la condición era solo `s.exterior`, así que
+  // una partición interior alcanzada por el sol no tenía fila en la tabla
+  // aunque el motor le hubiera asignado energía — y en un aula con el
+  // cerramiento marcado adiabático no aparecía ninguna.
+  const extSurfs = surfaces.filter(s => {
+    if(!s.mesh || !s.mesh.geometry || !_radResults.has(s.id)) return false;
+    if(s.exterior) return true;
+    const r = _radResults.get(s.id);
+    return !!(r && r.int_ann > 0);
+  });
   if(!extSurfs.length) return;
 
   // Values for chosen period
@@ -28928,9 +29178,9 @@ function actualizarRadiacion(){
     const isFloorTrans = rdata && rdata._isFloorTransmitted;
     const isIntRecv    = rdata && rdata._isInteriorReceiver;
     const floorNote = isFloorTrans
-      ? `<span title="Radiación solar transmitida al interior a través de acristalamientos (SHGC×I×dirt) repartida sobre el piso" style="font-size:.5rem;color:#88cc55;margin-left:2px">☀→piso</span>`
+      ? `<span title="Radiación solar que entra por los huecos y cae sobre esta superficie, trazada rayo a rayo (haz directo) y por factores de vista (difusa transmitida). Primer rebote: no incluye lo que esta superficie reflejaría hacia otras." style="font-size:.5rem;color:#88cc55;margin-left:2px">☀→piso</span>`
       : (isIntRecv
-        ? `<span title="Radiación solar transmitida que llega a esta partición interior por reflexión múltiple" style="font-size:.5rem;color:#88aac8;margin-left:2px">☀→int</span>`
+        ? `<span title="Radiación solar que entra por los huecos y cae sobre esta superficie interior, trazada rayo a rayo (haz directo) y por factores de vista (difusa transmitida). Primer rebote." style="font-size:.5rem;color:#88aac8;margin-left:2px">☀→int</span>`
         : '');
     return `<tr style="${isFloorTrans?'background:rgba(136,204,85,0.06)':(isIntRecv?'background:rgba(136,170,200,0.06)':'')}">
       <td style="padding:2px 3px 2px 4px;width:8px;background:rgb(${r},${g},${b})"></td>
@@ -29510,7 +29760,7 @@ function mostrarAcercaDeNuevo(){
   <div style="background:var(--bg2);border:1px solid var(--border);border-radius:10px;width:min(720px,96vw);max-height:90vh;overflow-y:auto;box-shadow:0 24px 60px rgba(0,0,0,.75);padding:30px 36px 24px">
     <div style="display:flex;align-items:flex-start;justify-content:space-between;margin-bottom:18px;border-bottom:2px solid var(--border);padding-bottom:14px">
       <div>
-        <div style="font-size:1.7rem;font-weight:800;color:var(--text);letter-spacing:.04em">BIO<em style="color:var(--accent);font-style:normal">SIM</em> <span style="font-size:.85rem;color:var(--text3);font-weight:400;margin-left:6px">v13.0</span></div>
+        <div style="font-size:1.7rem;font-weight:800;color:var(--text);letter-spacing:.04em">BIO<em style="color:var(--accent);font-style:normal">SIM</em> <span style="font-size:.85rem;color:var(--text3);font-weight:400;margin-left:6px">v13.1</span></div>
         <div style="font-size:.72rem;color:var(--text3);margin-top:4px;font-family:var(--font-mono)">Simulador Bioclimático Educativo</div>
       </div>
       <button onclick="document.getElementById('modalAcercaNew').remove()" style="background:none;border:none;font-size:1.5rem;color:var(--text3);cursor:pointer;padding:2px 8px;line-height:1">✕</button>
@@ -29589,6 +29839,65 @@ function mostrarAcercaDeNuevo(){
         <li style="margin-bottom:7px">Herramientas de modelo: inversión de normales, división de superficies
           fundidas al importar, separación por aristas reales del archivo de origen, visualización por zona
           y por etiqueta, y plano de sección arrastrable.</li>
+      </ul>
+
+      <div style="font-size:.8rem;font-weight:700;color:var(--accent);text-transform:uppercase;letter-spacing:.06em;border-bottom:1px solid var(--border);padding-bottom:4px;margin:20px 0 8px">Nuevo en v13.1</div>
+      <ul style="padding-left:20px;margin:8px 0">
+        <li style="margin-bottom:7px"><strong style="color:var(--text)">El reparto fijo 60/40 se retiró: la radiación
+          que entra por los huecos ahora se traza.</strong> Hasta v13.0, la energía solar transmitida se
+          distribuía por una regla constante —60 % a pisos y losas, 40 % a particiones interiores, uniforme
+          por m² dentro de cada grupo—. Aquella regla tenía tres defectos comprobables: era <b>ciega al
+          área</b> (en un modelo de prueba las particiones recibían 111 kWh/m² y el piso 88, al revés de lo
+          físico, solo porque el 40 % se dividía entre 37,6 m² y el 60 % entre 70,7 m²), era <b>ciega a la
+          geometría</b> (mover o reorientar el hueco no cambiaba nada) y <b>se rendía</b> cuando el modelo
+          no tenía ni piso ni partición interior, que es el caso de un aula modelada como cascarón: ahí no
+          repartía nada y la energía no aparecía en ninguna superficie.
+          <br><br>
+          Ahora el <b>haz directo</b> se traza con el BVH: hasta 400 rayos por hueco en la dirección de
+          propagación del sol, y la primera superficie golpeada recibe la energía. La <b>difusa
+          transmitida</b>, que no forma mancha, se reparte por factores de vista medidos lanzando los 145
+          parches de Tregenza hacia el interior. Puede recibir cualquier superficie, incluidas las
+          adiabáticas y las compartidas, que antes no estaban ni en la lista.
+          <br><br>
+          Para que la alta densidad de rayos no se pague cada hora, el reparto se <b>cachea por dirección
+          solar</b> cuantizada a 2°: la superficie donde cae el haz depende solo de la dirección del sol,
+          no de su magnitud, así que el bucle horario queda en una consulta de tabla. En el modelo
+          ESTRATEGIAS son 1.786 sensores y 4.163 direcciones cacheadas, y el análisis pasa de 2,1 a 3,1 s.
+          <br><br>
+          <b>Verificado.</b> La energía repartida es exactamente la que el balance térmico mete en la zona
+          (I · SHGC · ensuciamiento · área): el cierre es del <b>±0,000 %</b> en los cuatro modelos de
+          prueba, contando aparte lo que sale del modelo por otro hueco. Y converge: al doblar los sensores
+          de 400 a 800, las superficies que concentran la energía se mueven <b>menos del 0,2 %</b>
+          (1,0 % en el peor caso de un modelo multizona).
+          <br><br>
+          <b>Dos límites que conviene conocer.</b> Es <b>primer rebote</b>: la energía se queda donde llega
+          y no se vuelve a repartir por reflexión difusa entre superficies interiores, porque BioSim no
+          modela interreflexión en ningún sitio. Y las cifras por m² de las <b>esquirlas</b> son ruidosas:
+          una superficie de pocos decímetros cuadrados recibe pocos rayos; en los modelos de prueba las
+          superficies con menos del 1 % de la energía suman el 5 % del total, y es ahí donde el valor por
+          m² no es de fiar.
+          <br><br>
+          <b>No cambia ninguna temperatura</b>, y es importante no esperarlo: el modelo térmico tiene un
+          nodo por zona, así que la energía transmitida va al aire sea cual sea la superficie sobre la que
+          caiga. Medido: las series horarias de los seis modelos son idénticas a v13.0 hora por hora. Esto
+          arregla el mapa de radiación, no el balance.</li>
+
+        <li style="margin-bottom:7px"><strong style="color:var(--text)">El PDF exportado ya sale con el nombre del
+          análisis.</strong> El diálogo «Guardar como PDF» aparecía con el campo de nombre vacío. No era el
+          título: se comprobó capturando lo que se escribe en los ocho informes y todos llevaban su
+          <span style="font-family:var(--font-mono);font-size:.94em;color:var(--accent2)">&lt;title&gt;</span> correcto. La causa es que el informe se montaba en una
+          ventana emergente <span style="font-family:var(--font-mono);font-size:.94em;color:var(--accent2)">about:blank</span>, y Chromium no deduce de su título el
+          nombre del archivo en ese caso. En un navegador normal sí lo hace, y de ahí venían los PDF con
+          nombre de versiones anteriores; el fallo solo se veía dentro de la aplicación de escritorio.
+          <br><br>
+          Ahora, en la aplicación de escritorio, el informe lo imprime el proceso principal con
+          <span style="font-family:var(--font-mono);font-size:.94em;color:var(--accent2)">printToPDF</span> y el diálogo de guardado se abre con el nombre del
+          análisis ya puesto —«Perfil Horario de Temperatura», «Análisis de Confort Térmico»,
+          «Estimación de cargas HVAC»…, con el alcance por zonas añadido cuando hay filtro—. En navegador
+          se mantiene la ventana emergente, ahora con el título asignado también por JavaScript. Si la
+          ruta del proceso principal falla por cualquier motivo, se cae a la ventana emergente: el peor
+          caso es el comportamiento anterior, no quedarse sin exportar. De paso, el botón de la pestaña de
+          Radiación duplicaba el sufijo y titulaba «Radiación Solar Incidente — BioSim — BioSim».</li>
       </ul>
 
       <div style="font-size:.8rem;font-weight:700;color:var(--accent);text-transform:uppercase;letter-spacing:.06em;border-bottom:1px solid var(--border);padding-bottom:4px;margin:20px 0 8px">Corregido en v13.0</div>
@@ -30251,14 +30560,44 @@ function mostrarAcercaDeNuevo(){
           sensores donde la obstrucción es irregular (celosías, vegetación). Las zonas de sombra pueden
           declararse translúcidas con un coeficiente τ. Lo que sigue sin modelarse es la
           <b>interreflexión</b>: los obstáculos bloquean pero no devuelven radiación.</li>
+        <li style="margin-bottom:7px"><strong style="color:var(--text)">Radiación que entra por los huecos (v13.1).</strong>
+          El haz <em>directo</em> se traza: desde cada hueco salen hasta 400 rayos en la dirección de
+          propagación del sol y la primera superficie golpeada recibe la energía, de modo que la mancha de
+          sol se desplaza por el día y por el año y la posición del hueco cambia el resultado. El reparto
+          por dirección solar se cachea cuantizado a 2°, así que la alta densidad de rayos no se paga cada
+          hora. La <em>difusa transmitida</em> no forma mancha —entra desde todo el hemisferio— y se
+          reparte por factores de vista medidos lanzando los 145 parches de Tregenza hacia el interior
+          desde cada hueco. Puede recibir cualquier superficie, incluidas las adiabáticas y las
+          particiones compartidas. La energía repartida es exactamente la que el balance térmico mete en
+          la zona (I · SHGC · ensuciamiento · área), verificado al <span style="font-family:var(--font-mono);font-size:.94em;color:var(--accent2)">±0,000 %</span>
+          sobre cuatro modelos: lo que cambia es dónde se deposita, no cuánta hay.
+          <br><br>
+          Hasta v13.0 esto era un reparto fijo: 60 % a pisos y 40 % a particiones interiores, uniforme por
+          m² dentro de cada grupo. Aquella regla era ciega al área —en un modelo de prueba las particiones
+          salían con 111 kWh/m² y el piso con 88, al revés de lo que ocurre físicamente—, ciega a la
+          geometría —mover el hueco no cambiaba nada— y se rendía cuando el modelo no tenía ni piso ni
+          partición interior, que es el caso de cualquier aula modelada como cascarón.
+          <br><br>
+          <b>No cambia ninguna temperatura.</b> El modelo térmico tiene un nodo por zona, así que toda la
+          energía transmitida va al aire sea cual sea la superficie sobre la que caiga; pasar el reparto
+          antiguo de 60/40 a 90/10 movía la máxima 0,0000 °C. Esto arregla el mapa de radiación, no el
+          balance. Para que el punto de caída importe térmicamente haría falta un nodo de temperatura por
+          superficie, que es otro motor.</li>
         <li style="margin-bottom:7px"><strong style="color:var(--text)">Sin interreflexión entre superficies.</strong> Igual que
           Ecotect, los obstáculos bloquean pero no devuelven radiación. La reflejada procede únicamente
           del plano de terreno mediante una albedo global.</li>
         <li style="margin-bottom:7px"><strong style="color:var(--text)">Método pseudo-dinámico.</strong> Las admitancias resuelven
           la respuesta cíclica en torno a un valor medio; no es un balance dinámico hora a hora con
           funciones de transferencia como el de EnergyPlus o TAS.</li>
-        <li style="margin-bottom:7px">La radiación transmitida al interior por los acristalamientos se reparte con pesos
-          fijos (<span style="font-family:var(--font-mono);font-size:.94em;color:var(--accent2)">60 % pisos · 40 % particiones</span>), sin trazado de rayos interior.</li>
+        <li style="margin-bottom:7px"><strong style="color:var(--text)">La radiación transmitida al interior se traza,
+          pero solo el primer rebote.</strong> Desde v13.1 el haz directo que entra por cada hueco se traza
+          con el BVH y se deposita sobre la superficie que golpea; la difusa transmitida se reparte por
+          factores de vista medidos hacia dentro. Lo que NO se modela es el segundo rebote: la energía se
+          queda donde llega y no se vuelve a repartir por reflexión difusa entre superficies interiores.
+          Es el término dominante, no el total. Además, las cifras por superficie están convergidas para
+          las que concentran la energía (desviación &lt;0,2 % al doblar los sensores), pero una esquirla de
+          pocos decímetros cuadrados recibe pocos rayos y su valor por m² es ruidoso: en los modelos de
+          prueba, las superficies con menos del 1 % de la energía suman en conjunto el 5 %.</li>
         <li style="margin-bottom:7px"><strong style="color:var(--text)">Detección de ejes y unidades.</strong> Los
           archivos OBJ y STL <b>no declaran</b> ni sus unidades ni su eje vertical: el dato no está en
           el archivo y toda propuesta del diálogo es una deducción. La principal busca la firma del
