@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>BioSim v13.7</title>
+<title>BioSim v13.8</title>
 <!-- Icono de la aplicación, embebido como data URI para mantener el
      archivo 100% autocontenido: sin él, el navegador pediría /favicon.ico
      al servidor y en modo file:// dejaría un 404 en la consola. -->
@@ -4146,7 +4146,7 @@ canvas#cv{display:block;}
 
 <!-- TOPBAR -->
 <div id="topbar">
-  <div class="logo">BIO<em>SIM</em> <span style="font-size:.6rem;color:var(--text3);font-weight:400">v13.7</span></div>
+  <div class="logo">BIO<em>SIM</em> <span style="font-size:.6rem;color:var(--text3);font-weight:400">v13.8</span></div>
   <div class="menu-item" id="menuArchivo" onclick="toggleMenuArchivo(event)">Archivo
     <div class="menu-dropdown">
       <a onclick="guardarProyecto()" style="font-weight:700" title="Sobrescribe el archivo del proyecto sin preguntar. La primera vez pide dónde guardarlo.">💾 Guardar proyecto <span style="float:right;opacity:.55;font-weight:400">Ctrl+S</span></a>
@@ -5676,7 +5676,7 @@ canvas#cv{display:block;}
     </div>
   </div>
 </div>
-<div id="log"><span style="font-size:.6rem;color:var(--text3);flex-shrink:0">▶</span><div id="logTxt">BioSim v13.7 — listo · Fusión v6.8 (offline + BVH + contraventanas + confort) con v6.3: sombra parcial multipunto sobre BVH, corrección del NORTE en sombras/radiación, paneles colapsables (clic en divisores) y bootstrap reparado.</div></div>
+<div id="log"><span style="font-size:.6rem;color:var(--text3);flex-shrink:0">▶</span><div id="logTxt">BioSim v13.8 — listo · Fusión v6.8 (offline + BVH + contraventanas + confort) con v6.3: sombra parcial multipunto sobre BVH, corrección del NORTE en sombras/radiación, paneles colapsables (clic en divisores) y bootstrap reparado.</div></div>
 
 <!-- PROGRESS -->
 <div id="simProg" class="h">
@@ -22546,7 +22546,7 @@ function renderSeasonResults(){
         ['Muros (cond.+solar)', tot.gainWalls + tot.gainWallsSol, '#e06060'],
         ['Cubierta (cond.+solar)', tot.gainRoof + tot.gainRoofSol, '#c050c0'],
         ['Piso en terreno', tot.gainFloor, '#50a060'],
-        ['Entrepisos', tot.gainSlab, '#a58b6f'],
+        ['Entrepisos', tot.gainSlab, '#8D8A86'],
         ['Ventilación', tot.gainVent, '#5096b0'],
         ['Infiltración', tot.gainInfil, '#60b070']
       ], sumGains)}
@@ -22558,7 +22558,7 @@ function renderSeasonResults(){
         ['Muros', tot.lossWalls, '#e06060'],
         ['Cubierta', tot.lossRoof, '#c050c0'],
         ['Piso en terreno', tot.lossFloor, '#50a060'],
-        ['Entrepisos', tot.lossSlab, '#a58b6f'],
+        ['Entrepisos', tot.lossSlab, '#8D8A86'],
         ['Ventilación', tot.lossVent, '#5096b0'],
         ['Infiltración', tot.lossInfil, '#60b070']
       ], sumLosses)}
@@ -26583,7 +26583,7 @@ function generarInforme(){
     {label:'Infiltración',     gain: tot.gainInfil||0,    loss: tot.lossInfil||0,   color:'#2ecc71'},
     {label:'Terreno',          gain: tot.gainFloor||0,    loss: tot.lossFloor||0,   color:'#27ae60'},
     // v13.5 · losas que NO tocan el terreno: entrepisos y pisos elevados.
-    {label:'Entrepisos',       gain: tot.gainSlab||0,     loss: tot.lossSlab||0,    color:'#a58b6f'},
+    {label:'Entrepisos',       gain: tot.gainSlab||0,     loss: tot.lossSlab||0,    color:'#8D8A86'},
     // FASE 3 · intercambio entre zonas a través de superficies compartidas
     {label:'Interzonal ↔',     gain: tot.gainShared||0,   loss: tot.lossShared||0,  color:'#a06ed6'},
   ];
@@ -26840,7 +26840,7 @@ function generarInforme(){
               color:({'Equipos':'#ED980A','Iluminación':'#F8C10E','Personas':'#81574E',
                 'Ventilación':'#1abc9c','Infiltración':'#2ecc71',
                 'Acristalamientos':'#43EEEE','Muros exteriores':'#EE1D0A',
-                'Cubierta':'#C043EE','Terreno':'#27ae60','Entrepisos':'#a58b6f'})[x.label]||'#8899cc'
+                'Cubierta':'#C043EE','Terreno':'#27ae60','Entrepisos':'#8D8A86'})[x.label]||'#8899cc'
             })), gTotal, 180)}
             <div style="font-size:.52rem;color:#c04020;font-weight:600;margin-top:4px;text-align:center">Ganancias brutas</div>
           </div>
@@ -26850,7 +26850,7 @@ function generarInforme(){
             color:({'Equipos':'#ED980A','Iluminación':'#F8C10E','Personas':'#81574E',
               'Ventilación':'#1abc9c','Infiltración':'#2ecc71',
               'Acristalamientos':'#43EEEE','Muros exteriores':'#EE1D0A',
-              'Cubierta':'#C043EE','Terreno':'#27ae60','Entrepisos':'#a58b6f'})[x.label]||'#8899cc'
+              'Cubierta':'#C043EE','Terreno':'#27ae60','Entrepisos':'#8D8A86'})[x.label]||'#8899cc'
           })), gTotal, 210)}
           </div>
         </div>
@@ -26861,7 +26861,7 @@ function generarInforme(){
               val:x.val, label:x.label,
               color:({'Ventilación':'#16a085','Infiltración':'#27ae60',
                 'Acristalamiento':'#43EEEE','Muros exteriores':'#EE1D0A',
-                'Cubierta':'#C043EE','Terreno':'#1e8449','Entrepisos':'#8a7152'})[x.label]||'#6688bb'
+                'Cubierta':'#C043EE','Terreno':'#1e8449','Entrepisos':'#8D8A86'})[x.label]||'#6688bb'
             })), lTotal, 180)}
             <div style="font-size:.52rem;color:#2060c0;font-weight:600;margin-top:4px;text-align:center">Pérdidas brutas</div>
           </div>
@@ -26870,7 +26870,7 @@ function generarInforme(){
             val:x.val, label:x.label,
             color:({'Ventilación':'#16a085','Infiltración':'#27ae60',
               'Acristalamiento':'#43EEEE','Muros exteriores':'#EE1D0A',
-              'Cubierta':'#C043EE','Terreno':'#1e8449','Entrepisos':'#8a7152'})[x.label]||'#6688bb'
+              'Cubierta':'#C043EE','Terreno':'#1e8449','Entrepisos':'#8D8A86'})[x.label]||'#6688bb'
           })), lTotal, 210)}
           </div>
         </div>
@@ -27003,7 +27003,7 @@ function generarInforme(){
             'Equipos':'#ED980A','Iluminación':'#F8C10E','Personas':'#81574E',
             'Ventilación':'#1abc9c','Infiltración':'#2ecc71',
             'Acristalamientos':'#43EEEE','Muros exteriores':'#EE1D0A',
-            'Cubierta':'#C043EE','Terreno':'#27ae60','Entrepisos':'#a58b6f'
+            'Cubierta':'#C043EE','Terreno':'#27ae60','Entrepisos':'#8D8A86'
           };
           const col = GAIN_COLORS[x.label] || '#8899cc';
           if(x.sub) return `<tr style="border-bottom:1px solid #f0f0e8;background:#fffce8">
@@ -27029,7 +27029,7 @@ function generarInforme(){
           const LOSS_COLORS = {
             'Ventilación':'#16a085','Infiltración':'#27ae60',
             'Acristalamiento':'#43EEEE','Muros exteriores':'#EE1D0A',
-            'Cubierta':'#C043EE','Terreno':'#1e8449','Entrepisos':'#8a7152'
+            'Cubierta':'#C043EE','Terreno':'#1e8449','Entrepisos':'#8D8A86'
           };
           const col = LOSS_COLORS[x.label] || '#6688bb';
           return `<tr style="border-bottom:1px solid #eef0f8">
@@ -28803,7 +28803,7 @@ img{
   <h1>INFORME DE BALANCE ENERGÉTICO</h1>
   ${body}
   <div class="rpt-footer">
-    Generado: ${new Date().toLocaleString('es')} &nbsp;·&nbsp; Método: CIBSE Admittance Guide A (2015) &nbsp;·&nbsp; BioSim v13.7
+    Generado: ${new Date().toLocaleString('es')} &nbsp;·&nbsp; Método: CIBSE Admittance Guide A (2015) &nbsp;·&nbsp; BioSim v13.8
   </div>
 </div>
 <script>
@@ -30661,7 +30661,7 @@ function mostrarAcercaDeNuevo(){
   <div style="background:var(--bg2);border:1px solid var(--border);border-radius:10px;width:min(720px,96vw);max-height:90vh;overflow-y:auto;box-shadow:0 24px 60px rgba(0,0,0,.75);padding:30px 36px 24px">
     <div style="display:flex;align-items:flex-start;justify-content:space-between;margin-bottom:18px;border-bottom:2px solid var(--border);padding-bottom:14px">
       <div>
-        <div style="font-size:1.7rem;font-weight:800;color:var(--text);letter-spacing:.04em">BIO<em style="color:var(--accent);font-style:normal">SIM</em> <span style="font-size:.85rem;color:var(--text3);font-weight:400;margin-left:6px">v13.7</span></div>
+        <div style="font-size:1.7rem;font-weight:800;color:var(--text);letter-spacing:.04em">BIO<em style="color:var(--accent);font-style:normal">SIM</em> <span style="font-size:.85rem;color:var(--text3);font-weight:400;margin-left:6px">v13.8</span></div>
         <div style="font-size:.72rem;color:var(--text3);margin-top:4px;font-family:var(--font-mono)">Simulador Bioclimático Educativo</div>
       </div>
       <button onclick="document.getElementById('modalAcercaNew').remove()" style="background:none;border:none;font-size:1.5rem;color:var(--text3);cursor:pointer;padding:2px 8px;line-height:1">✕</button>
@@ -30740,6 +30740,16 @@ function mostrarAcercaDeNuevo(){
         <li style="margin-bottom:7px">Herramientas de modelo: inversión de normales, división de superficies
           fundidas al importar, separación por aristas reales del archivo de origen, visualización por zona
           y por etiqueta, y plano de sección arrastrable.</li>
+      </ul>
+
+      <div style="font-size:.8rem;font-weight:700;color:var(--accent);text-transform:uppercase;letter-spacing:.06em;border-bottom:1px solid var(--border);padding-bottom:4px;margin:20px 0 8px">Corregido en v13.8</div>
+      <ul style="padding-left:20px;margin:8px 0">
+        <li style="margin-bottom:7px"><strong style="color:var(--text)">Los entrepisos se pintan de gris en el
+          balance.</strong> La partida nueva de la v13.5 heredó un pardo (#a58b6f) demasiado parecido al de
+          Personas (#81574E): en el anillo de ganancias las dos porciones se leían como la misma familia de
+          color, y son cosas sin relación —una es carga interna y la otra conducción por una losa—. Ahora
+          <b>#8D8A86</b>, un gris neutro, en los dos anillos y en los seis sitios donde se define la paleta.
+          Ninguna otra partida comparte ese color.</li>
       </ul>
 
       <div style="font-size:.8rem;font-weight:700;color:var(--accent);text-transform:uppercase;letter-spacing:.06em;border-bottom:1px solid var(--border);padding-bottom:4px;margin:20px 0 8px">Corregido en v13.7</div>
