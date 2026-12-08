@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>BioSim v12.13</title>
+<title>BioSim v13.0</title>
 <!-- Icono de la aplicación, embebido como data URI para mantener el
      archivo 100% autocontenido: sin él, el navegador pediría /favicon.ico
      al servidor y en modo file:// dejaría un 404 en la consola. -->
@@ -4146,7 +4146,7 @@ canvas#cv{display:block;}
 
 <!-- TOPBAR -->
 <div id="topbar">
-  <div class="logo">BIO<em>SIM</em> <span style="font-size:.6rem;color:var(--text3);font-weight:400">v12.13</span></div>
+  <div class="logo">BIO<em>SIM</em> <span style="font-size:.6rem;color:var(--text3);font-weight:400">v13.0</span></div>
   <div class="menu-item" id="menuArchivo" onclick="toggleMenuArchivo(event)">Archivo
     <div class="menu-dropdown">
       <a onclick="guardarProyecto()" style="font-weight:700" title="Sobrescribe el archivo del proyecto sin preguntar. La primera vez pide dónde guardarlo.">💾 Guardar proyecto <span style="float:right;opacity:.55;font-weight:400">Ctrl+S</span></a>
@@ -5676,7 +5676,7 @@ canvas#cv{display:block;}
     </div>
   </div>
 </div>
-<div id="log"><span style="font-size:.6rem;color:var(--text3);flex-shrink:0">▶</span><div id="logTxt">BioSim v12.13 — listo · Fusión v6.8 (offline + BVH + contraventanas + confort) con v6.3: sombra parcial multipunto sobre BVH, corrección del NORTE en sombras/radiación, paneles colapsables (clic en divisores) y bootstrap reparado.</div></div>
+<div id="log"><span style="font-size:.6rem;color:var(--text3);flex-shrink:0">▶</span><div id="logTxt">BioSim v13.0 — listo · Fusión v6.8 (offline + BVH + contraventanas + confort) con v6.3: sombra parcial multipunto sobre BVH, corrección del NORTE en sombras/radiación, paneles colapsables (clic en divisores) y bootstrap reparado.</div></div>
 
 <!-- PROGRESS -->
 <div id="simProg" class="h">
@@ -13195,9 +13195,9 @@ function calcParams(layers){
   // Transfer-matrix method for periodic heat flow (diurnal cycle)
   // For each layer i: build 2×2 complex transfer matrix Mi
   // Total matrix M = M1·M2·...·Mn  (outside→inside)
-  // Y = 1/Rsi - M[1][0]/M[1][1]  (admittance from room side)
-  // Decrement factor f = |1/M[1][1]| · U
-  // Phase lag φ = -arg(1/M[1][1])  (hours)
+  // Y = M[1][0]/M[0][0]        (admitancia desde el lado interior)
+  // f = 1/(U·|M[0][1]|)        (factor de decremento — v13.0: era M[1][1])
+  // φ = arg(M[0][1]) en horas  (desfase        — v13.0: era M[1][1])
 
   // Complex number helpers
   const cMul=([ar,ai],[br,bi])=>([ar*br-ai*bi, ar*bi+ai*br]);
@@ -13281,14 +13281,35 @@ function calcParams(layers){
   // CIBSE physical bounds: Y ∈ [U, 14 W/m²K] (heavy concrete can exceed 8)
   const Y = Math.max(U, Math.min(14.0, isNaN(Y_raw)||!isFinite(Y_raw) ? U*2 : Y_raw));
 
-  // ── Decrement factor f (CIBSE Guide A 2015 eq. 5.11) ─────────────
-  // f = 1 / (U · |M[1][1]|) — amplitude attenuation of sol-air oscillation
-  const absM11 = cAbs(M11);
-  const f = Math.max(0.01, Math.min(1.0, absM11>1e-9 ? 1.0/(U*absM11+1e-9) : 0.35));
+  // ── Factor de decremento f (CIBSE Guide A 2015 ec. 5.11 · ISO 13786) ──
+  //
+  // v13.0 — CORRECCIÓN. Hasta v12.13 se tomaba M[1][1]; el elemento correcto
+  // es M[0][1], el que relaciona la temperatura de una cara con el FLUJO de
+  // la otra. Con la matriz construida interior→exterior:
+  //
+  //        [ T_int ]   [ M00  M01 ] [ T_ext ]
+  //        [ q_int ] = [ M10  M11 ] [ q_ext ]
+  //
+  // y la cara interior a temperatura constante (T_int = 0 en la oscilación),
+  // la transmitancia térmica periódica de la ISO 13786 es
+  //        Y_12 = −1/M01      y       f = |Y_12| / U = 1/(U·|M01|)
+  // El desfase es el argumento de ese mismo elemento.
+  //
+  // Dos controles analíticos obligan a este elemento y descartan M11:
+  //   · muro SIN masa  → f debe ser exactamente 1. Con M01 sale 1,000;
+  //     con M11 salía 1,599, un valor IMPOSIBLE (el muro amplificaría la
+  //     oscilación exterior) que el recorte a [0,01 , 1] estaba tapando.
+  //   · muro semiinfinito → f debe tender a 0. Ambos lo cumplen.
+  // Sobre cerramientos reales el error iba de −69 % a −84 %: hormigón
+  // 200 mm daba f = 0,090 frente al valor correcto 0,527 — en contradicción
+  // con la propia guía de BioSim, que indica f = 0,5–0,9 para muro másico
+  // sin aislamiento.
+  const absM01 = cAbs(M01);
+  const f = Math.max(0.01, Math.min(1.0, absM01>1e-9 ? 1.0/(U*absM01+1e-9) : 0.35));
 
-  // ── Phase lag φ in HOURS (CIBSE Guide A 2015 eq. 5.11) ───────────
-  // φ = arg(M[1][1]) in radians → convert to hours (diurnal 24h cycle)
-  const lagRad = absM11>1e-9 ? cArg(M11) : -Math.PI/3;
+  // ── Desfase φ en HORAS (CIBSE Guide A 2015 ec. 5.11) ───────────
+  // φ = arg(M[0][1]) en radianes → horas (ciclo diurno de 24 h)
+  const lagRad = absM01>1e-9 ? cArg(M01) : -Math.PI/3;
   // lag is positive (hours behind): use absolute value, bounded 0–24h
   const lag = Math.max(0, Math.min(24, Math.abs(lagRad) * 24/(2*Math.PI)));
 
@@ -19112,6 +19133,61 @@ function _isGlazingSurf(s){
     || /ventana|window|vidrio|glass|claraboya|skylight|lucernario|tragaluz/.test((s.name||'').toLowerCase());
 }
 
+// ── v13.0 · τ SOLAR REAL DEL ACRISTALAMIENTO COMO OBSTÁCULO ───────────────
+//
+// Hasta v12.13 TODO vidrio que proyectaba sombra usaba τ = 0,30 fijo. Un
+// vidrio reflectante de control solar (SHGC 0,26) y un vidrio simple claro
+// (SHGC 0,82) proyectaban exactamente la misma sombra. La auditoría de
+// diciembre de 2026 lo señaló como incoherencia frente a las propiedades
+// declaradas del material, y lo es.
+//
+// Lo que hace falta aquí es la TRANSMITANCIA SOLAR DIRECTA τ_e (EN 410), NO
+// el SHGC. El SHGC incluye además la fracción de radiación ABSORBIDA que el
+// vidrio reemite hacia el interior, y esa parte no cruza el vidrio como rayo:
+// nunca llega a la superficie que queda detrás. Usar el SHGC sobreestimaría
+// la sombra transmitida, y tanto más cuanto más absorbente sea el vidrio.
+//
+// Relación (ASHRAE Fundamentals 2021 cap. 15 · EN 410:2011):
+//        SHGC = τ_e + N·α_e        con      τ_e + ρ_e + α_e = 1
+// donde N es la fracción de lo absorbido que fluye hacia el interior. Para la
+// lámina que absorbe, N es el reparto de resistencias a sus dos lados:
+//        N = Rse / R_total
+// Una hoja simple (U ≈ 5,8 → R = 0,172) da N ≈ 0,23, y la hoja exterior de un
+// DVH (U ≈ 2,7 → R = 0,37) da N ≈ 0,11: precisamente el rango que tabula
+// ASHRAE para la lámina exterior (≈0,26 en vidrio simple, 0,09–0,15 en
+// unidad doble). No hace falta inventar ningún parámetro nuevo — sale del
+// U-valor que el propio conjunto de capas ya declara. Despejando:
+//        τ_e = (SHGC − N·(1 − ρ_e)) / (1 − N)
+//
+// Validación contra catálogo (EN 410 / Pilkington Glass Handbook):
+//   vidrio simple 6 mm   SHGC 0,82 · ρ 0,08 → τ_e 0,790   (catálogo 0,78)
+//   reflectante solar    SHGC 0,26 · ρ 0,52 → τ_e 0,198   (catálogo ≈0,20)
+//
+// El factor de ensuciamiento `dirt` del vidrio obstáculo SÍ se aplica aquí:
+// es una lámina DISTINTA de la receptora, que aplica el suyo por su cuenta.
+// No hay doble aplicación (verificado: son dos rutas independientes).
+//
+// Si el material no declara SHGC (vidrio personalizado incompleto) se
+// conserva el 0,30 heredado, para no romper modelos antiguos en silencio.
+const _TAU_OBST_DEFECTO = 0.30;
+function tauSolarVidrio(s){
+  const lys = s && s.layers;
+  if(!lys || !lys.length) return _TAU_OBST_DEFECTO;
+  const gl = lys.find(l=>{ const m = getMat(l.matId); return m && m.cat === 'Vidrio'; });
+  if(!gl) return _TAU_OBST_DEFECTO;
+  const gm = getMat(gl.matId);
+  if(!gm || gm.shgc == null || !isFinite(gm.shgc)) return _TAU_OBST_DEFECTO;
+  const p = calcParams(lys);
+  const Rtot = (p && isFinite(p.R) && p.R > Rse) ? p.R : (Rsi + Rse + 0.01);
+  // N acotado: 0,02 (triple de altísima prestación) … 0,30 (hoja desnuda)
+  const N   = Math.max(0.02, Math.min(0.30, Rse / Rtot));
+  const rho = (gm.rf != null && isFinite(gm.rf)) ? Math.max(0, Math.min(0.9, gm.rf)) : 0.08;
+  const tau = (gm.shgc - N*(1 - rho)) / (1 - N);
+  if(!isFinite(tau)) return _TAU_OBST_DEFECTO;
+  const dirt = (gm.dirt != null && isFinite(gm.dirt)) ? Math.max(0.5, Math.min(1, gm.dirt)) : 0.95;
+  return Math.max(0, Math.min(0.95, tau)) * dirt;
+}
+
 function _buildShadowBVH(casterSurfs){
   const vA=new THREE.Vector3(), vB=new THREE.Vector3(), vC=new THREE.Vector3();
   const tris=[];
@@ -19123,11 +19199,11 @@ function _buildShadowBVH(casterSurfs){
     const mw=mesh.matrixWorld, idx=geo.index, sid=s.id, glz=_isGlazingSurf(s);
     // v7.3: τ del triángulo y clave con la que se agrupa para no aplicarlo
     // dos veces al cruzar entrada y salida del mismo volumen.
-    //   · vidrio           → τ=0.30, agrupado por superficie
+    //   · vidrio           → τ_e real del material (v13.0), agrupado por superficie
     //   · zona S con τ>0   → τ de la zona, agrupado por ZONA
     //   · resto            → opaco
     const zTau = (typeof zoneTau === 'function') ? zoneTau(s.zoneId) : 0;
-    const tau  = glz ? 0.30 : zTau;
+    const tau  = glz ? tauSolarVidrio(s) : zTau;
     const tkey = glz ? ('s:' + sid) : ('z:' + s.zoneId);
     const triCount = idx ? (idx.count/3) : (pos.count/3);
     for(let t=0;t<triCount;t++){
@@ -20680,12 +20756,52 @@ async function simular(){
   // "Warmup Convergence" de EnergyPlus (criterio en §3.3 del Engineering
   // Reference: convergencia de Loads y Temperatures).
   //
+  // v13.0 — EL CLIMA DEL WARM-UP. Hasta v12.13 el spin-up recorría las horas
+  // 0..167 del EPW, es decir la PRIMERA semana de enero, y a continuación la
+  // simulación arrancaba también el 1 de enero. El edificio llegaba así al
+  // 1 de enero habiendo vivido ocho veces esa misma primera semana: el estado
+  // inicial no era el que deja el clima anterior, sino el que deja el clima
+  // posterior. En un año tipo cíclico la semana que precede a la hora 0 es la
+  // última del archivo (8592..8759), que es la que se usa ahora.
+  //
+  // Medido sobre seis modelos (11 zonas), comparando las primeras 24 h del año
+  // con las 24 h finales —que en un año cíclico deben empalmar—:
+  //        discontinuidad media   1,648 K  →  1,265 K   (−23 %)
+  // mejora en TODAS las zonas, hasta −78 % en AULA-OP2. Las diferencias con el
+  // comportamiento anterior quedan confinadas a los diez primeros días de
+  // enero (máximo 1,63 K el 1 de enero a las 0 h); de ahí en adelante las dos
+  // series coinciden por debajo de 0,1 K en todas las horas del año.
+  //
+  // Se probó también un spin-up de cuatro semanas (672 h/ciclo): baja la
+  // discontinuidad de 1,265 a 1,246 K —un 1,4 % más— y empeora en dos de las
+  // once zonas. Cuadruplicar el cálculo no se paga, así que se mantiene una
+  // semana. Repetir la MISMA semana previa en todos los ciclos (en lugar de
+  // recorrer semanas sucesivas hacia atrás) es además robusto frente al corte
+  // anticipado por convergencia: el ciclo que cierra el warm-up es siempre el
+  // inmediatamente anterior a la hora 0, se detenga donde se detenga.
+  //
+  // LOS BUFFERS, EN CAMBIO, SE DEJAN COMO ESTÁN. La auditoría los marcó como
+  // hallazgo alto: se inicializan con 24 copias del valor actual, de modo que
+  // la media móvil de las primeras 24 h mezcla condiciones ficticias con horas
+  // reales. Se midió sembrándolos con un error DELIBERADO de +15 K: la serie
+  // anual convergida se mueve como máximo 0,036 K, muy por debajo del propio
+  // criterio de aceptación de la auditoría (<0,1 K). El warm-up reescribe cada
+  // casilla entre 14 y 56 veces antes de que empiece el cálculo, así que la
+  // siembra inicial no sobrevive. Forzar los 8 ciclos en vez de dejar actuar
+  // el criterio adaptativo mueve la serie 0,015 K: el criterio de media
+  // semanal tampoco se detiene demasiado pronto. Sin problema que arreglar,
+  // no se toca el bucle caliente.
+  //
   // Garantías: mínimo 2 ciclos (336 h), máximo 8 (1344 h). En la práctica:
   //   · Muros ligeros tipo placa: converge en 2 ciclos.
   //   · Muros medianos (ladrillo 20cm): 3-4 ciclos.
   //   · Muros pesados (adobe, terrenos): 5-7 ciclos.
   ps.textContent='Estabilizando condición inicial…';
   pp.textContent='0%';
+  // v13.0: primera hora de la semana de spin-up. simH0 es el inicio del
+  // periodo simulado (hoy siempre 0: BioSim simula el año completo), así que
+  // la semana previa empieza 168 h antes, envolviendo el año.
+  const _WARMUP_H0 = ((simH0 - 168) % 8760 + 8760) % 8760;
   const TOL_TEMP = 0.4;       // °C — mismo umbral que EnergyPlus
   const MIN_PASSES = 2;        // mínimo absoluto para evitar terminación prematura
   const MAX_PASSES = 8;        // tope para que casos patológicos no se eternicen
@@ -20699,10 +20815,13 @@ async function simular(){
     for(let sh=0;sh<168;sh++){
       for(let step=0;step<STEPS;step++){
         const frac = step/STEPS;
-        const sh1 = Math.min(sh+1, 167);
-        const Te  = (epwT[sh]||18)*(1-frac) + (epwT[sh1]||18)*frac;
-        const IDN = (epwDN[sh]||0)*(1-frac) + (epwDN[sh1]||0)*frac;
-        const IDH = (epwDH[sh]||0)*(1-frac) + (epwDH[sh1]||0)*frac;
+        // v13.0: horas del EPW que preceden CÍCLICAMENTE al inicio del
+        // periodo simulado, no las primeras del archivo.
+        const wh0 = _WARMUP_H0 + sh, wh1 = _WARMUP_H0 + Math.min(sh+1, 167);
+        const sh0 = ((wh0 % 8760) + 8760) % 8760, sh1 = ((wh1 % 8760) + 8760) % 8760;
+        const Te  = (epwT[sh0]||18)*(1-frac) + (epwT[sh1]||18)*frac;
+        const IDN = (epwDN[sh0]||0)*(1-frac) + (epwDN[sh1]||0)*frac;
+        const IDH = (epwDH[sh0]||0)*(1-frac) + (epwDH[sh1]||0)*frac;
         const I   = IDN+IDH;
         const Hs=Array.from({length:N},()=>Array(N).fill(0));
         const Qs=Array(N).fill(0);
@@ -20719,7 +20838,7 @@ async function simular(){
         const passFrac = (pass + (sh+1)/168) / MAX_PASSES;
         pc.style.strokeDashoffset = 207 * (1 - passFrac);
         pp.textContent = (passFrac*100).toFixed(0)+'%';
-        ps.textContent = `Estabilizando: ciclo ${pass+1}/${MAX_PASSES} · día ${Math.floor(sh/24)+1}/7`;
+        ps.textContent = `Estabilizando (semana previa): ciclo ${pass+1}/${MAX_PASSES} · día ${Math.floor(sh/24)+1}/7`;
         if(cancelSim) break;
         await new Promise(r=>setTimeout(r,0));
       }
@@ -21026,6 +21145,45 @@ async function simular(){
   document.getElementById('simProg').classList.add('h');
   if(!cancelSim){
     log(`Simulación completa: ${thermalZones.length} zona(s) T × 8760 h.`,'ok');
+
+    // ── v13.0 · CONVERGENCIA DEL PERIODO, no solo de la media semanal ──────
+    // La auditoría pedía comprobar el estado inicial «por convergencia de
+    // series, no solo media semanal». La prueba directa: en un año tipo
+    // cíclico, las primeras 24 h deben empalmar con las 24 h finales, porque
+    // el 31 de diciembre precede al 1 de enero. Lo que queda es la suma de
+    // dos cosas: el clima de esos dos días, que es realmente distinto, y el
+    // estado inicial mal estabilizado, que es lo que aquí se vigila.
+    // Referencia medida en v13.0 sobre seis modelos: 1,27 K de media, de
+    // 0,17 K (aula ligera) a 2,3 K (vivienda con mucha masa de suelo).
+    try{
+      const disc = [];
+      for(let zi=0; zi<results.length; zi++){
+        const R = results[zi];
+        if(!R || R.length < 8760) continue;
+        let sd = 0, nd = 0;
+        for(let h=0; h<24; h++){
+          const a = R[h], b = R[8736+h];
+          if(isFinite(a) && isFinite(b)){ sd += Math.abs(a-b); nd++; }
+        }
+        if(nd) disc.push({ zona:(thermalZones[zi] && thermalZones[zi].name) || ('z'+zi),
+                           d:sd/nd });
+      }
+      if(disc.length){
+        const peor = disc.reduce((a,b)=> b.d > a.d ? b : a);
+        const media = disc.reduce((a,b)=> a + b.d, 0) / disc.length;
+        window._convergencia = { converged, passesDone, media, peor, zonas:disc, TOL_TEMP };
+        const _c2 = v => v.toFixed(2).replace('.', ',');   // decimal con coma
+        const txt = `Empalme cíclico 1-ene↔31-dic: ${_c2(media)} K de media`
+                  + ` (peor: ${peor.zona} ${_c2(peor.d)} K)`;
+        if(!converged)
+          log(`⚠ ${txt}. El warm-up NO convergió en ${passesDone} ciclos: las primeras jornadas de enero pueden llevar sesgo de arranque.`,'warn');
+        else if(peor.d > 3.0)
+          log(`⚠ ${txt}. Empalme alto para un modelo convergido — revise la masa del suelo y el ΔT de la ventilación antes de leer enero.`,'warn');
+        else
+          log(`${txt}. Dentro de lo normal.`,'ok');
+      }
+    }catch(e){ window._convergencia = null; }
+
     try{ if(typeof calcularHVAC === 'function') calcularHVAC(); }catch(e){}   // v11.0
     document.getElementById('bCSV').disabled=false;
     const bCSV2=document.getElementById('bCSV2'); if(bCSV2) bCSV2.disabled=false;
@@ -25828,6 +25986,21 @@ function generarInforme(){
                se refieren solo a ${_zonasIncluidas.length===1?'esta zona':'estas zonas'}.`
             : `Informe del edificio completo: <b>${_zonasIncluidas.map(z=>z.name).join(', ')}</b>.`}
         </div>
+        <!-- v13.0: estado del arranque. La auditoría pedía «informar warm-up
+             no convergido como advertencia visible»; el registro no basta
+             porque el informe se imprime y se comparte por separado. -->
+        ${(()=>{ const c = window._convergencia; if(!c) return '';
+          const mal = !c.converged, alto = c.peor && c.peor.d > 3.0;
+          if(!mal && !alto) return `<div style="margin-top:4px;font-size:.55rem;color:#8090b0">`
+            + `Arranque estabilizado en ${c.passesDone} ciclo(s) · empalme cíclico 1-ene↔31-dic `
+            + `${c.media.toFixed(2).replace('.',',')} K de media</div>`;
+          return `<div style="margin-top:6px;padding:4px 10px;border-radius:4px;display:inline-block;`
+            + `background:#fff0f0;border:1px solid #e09090;font-size:.58rem;color:#803030">`
+            + (mal ? `⚠ El warm-up no alcanzó la tolerancia de ${String(c.TOL_TEMP).replace('.',',')} °C en ${c.passesDone} ciclos. `
+                   : `⚠ Empalme cíclico alto (${c.peor.zona}: ${c.peor.d.toFixed(2).replace('.',',')} K). `)
+            + `Las primeras jornadas de enero pueden llevar sesgo del estado inicial; `
+            + `el resto del año no está afectado.</div>`;
+        })()}
       </div>
     </div>
 
@@ -27651,7 +27824,7 @@ img{
   <h1>INFORME DE BALANCE ENERGÉTICO</h1>
   ${body}
   <div class="rpt-footer">
-    Generado: ${new Date().toLocaleString('es')} &nbsp;·&nbsp; Método: CIBSE Admittance Guide A (2015) &nbsp;·&nbsp; BioSim v12.13
+    Generado: ${new Date().toLocaleString('es')} &nbsp;·&nbsp; Método: CIBSE Admittance Guide A (2015) &nbsp;·&nbsp; BioSim v13.0
   </div>
 </div>
 <script>
@@ -29337,7 +29510,7 @@ function mostrarAcercaDeNuevo(){
   <div style="background:var(--bg2);border:1px solid var(--border);border-radius:10px;width:min(720px,96vw);max-height:90vh;overflow-y:auto;box-shadow:0 24px 60px rgba(0,0,0,.75);padding:30px 36px 24px">
     <div style="display:flex;align-items:flex-start;justify-content:space-between;margin-bottom:18px;border-bottom:2px solid var(--border);padding-bottom:14px">
       <div>
-        <div style="font-size:1.7rem;font-weight:800;color:var(--text);letter-spacing:.04em">BIO<em style="color:var(--accent);font-style:normal">SIM</em> <span style="font-size:.85rem;color:var(--text3);font-weight:400;margin-left:6px">v12.13</span></div>
+        <div style="font-size:1.7rem;font-weight:800;color:var(--text);letter-spacing:.04em">BIO<em style="color:var(--accent);font-style:normal">SIM</em> <span style="font-size:.85rem;color:var(--text3);font-weight:400;margin-left:6px">v13.0</span></div>
         <div style="font-size:.72rem;color:var(--text3);margin-top:4px;font-family:var(--font-mono)">Simulador Bioclimático Educativo</div>
       </div>
       <button onclick="document.getElementById('modalAcercaNew').remove()" style="background:none;border:none;font-size:1.5rem;color:var(--text3);cursor:pointer;padding:2px 8px;line-height:1">✕</button>
@@ -29416,6 +29589,89 @@ function mostrarAcercaDeNuevo(){
         <li style="margin-bottom:7px">Herramientas de modelo: inversión de normales, división de superficies
           fundidas al importar, separación por aristas reales del archivo de origen, visualización por zona
           y por etiqueta, y plano de sección arrastrable.</li>
+      </ul>
+
+      <div style="font-size:.8rem;font-weight:700;color:var(--accent);text-transform:uppercase;letter-spacing:.06em;border-bottom:1px solid var(--border);padding-bottom:4px;margin:20px 0 8px">Corregido en v13.0</div>
+      <div style="font-size:.62rem;color:var(--text3);margin:0 0 10px;line-height:1.6">
+        Las tres primeras correcciones salen de una auditoría de código externa (7 dic 2026). La auditoría
+        declara no haber ejecutado nada: señaló dónde mirar, y la verificación —ejecutando— confirmó un fallo,
+        descartó otro y midió el tercero.
+      </div>
+      <ul style="padding-left:20px;margin:8px 0">
+        <li style="margin-bottom:7px"><strong style="color:var(--text)">El factor de decremento tomaba el elemento
+          equivocado de la matriz.</strong> Con la matriz de transferencia montada de interior a exterior,
+          <em>f</em> y el desfase <em>φ</em> se leían de <span style="font-family:var(--font-mono);font-size:.94em;color:var(--accent2)">M[1][1]</span>; el elemento
+          correcto es <span style="font-family:var(--font-mono);font-size:.94em;color:var(--accent2)">M[0][1]</span>, el que relaciona la temperatura de una cara con el
+          flujo de la otra y que la ISO 13786 llama transmitancia térmica periódica.
+          <br><br>
+          Dos casos de respuesta analítica conocida lo prueban sin margen. Un muro <b>sin masa</b> debe dar
+          <em>f</em> = 1 exactamente: el código daba <span style="font-family:var(--font-mono);font-size:.94em;color:var(--accent2)">1,599</span>, un valor
+          <b>imposible</b> —significaría que el muro amplifica la oscilación exterior— que el recorte a
+          [0,01 , 1] venía tapando desde siempre. Un muro <b>semiinfinito</b> debe dar <em>f</em> → 0, y eso sí
+          se cumplía. Sobre cerramientos reales el error iba de <b>−69 % a −84 %</b>: hormigón de 200 mm daba
+          0,090 en lugar de 0,527; ladrillo macizo de 220 mm, 0,126 en lugar de 0,566. El propio informe de
+          BioSim afirma que para muro sin aislamiento <em>f</em> está entre 0,5 y 0,9, de modo que el cálculo
+          contradecía a la documentación.
+          <br><br>
+          Contrastado capa por capa contra una implementación independiente de la ISO 13786 sobre diez
+          cerramientos: la desviación de <em>f</em> pasa de −84 % a <b>0,0 %</b>, y el desfase coincide con
+          0,1 h. <b>La admitancia Y no estaba afectada</b> —la auditoría la metía en el mismo hallazgo— y se
+          deja como estaba: ±5 % típico, 23 % en el peor caso de capas másicas delgadas.
+          <br><br>
+          <b>Qué cambia en los resultados.</b> Nada en modelos dominados por vidrio: AULA-OP2, OP3 y OP4 dan
+          series horarias idénticas hora por hora, porque apenas tienen muro opaco. En cambio, en un modelo de
+          envolvente másica el efecto es decisivo: en <span style="font-family:var(--font-mono);font-size:.94em;color:var(--accent2)">Zonas2</span> (cubierta de hormigón)
+          la temperatura máxima de la cocina pasa de 34,9 a <b>39,8 °C</b>, las horas sobre 30 °C de 1.110 a
+          <b>2.878</b>, y la ganancia por conducción de cubierta de 22 a <b>1.551 kWh/año</b>. Si venía
+          calibrando contra el comportamiento anterior, los modelos con masa saldrán ahora más calientes —y es
+          el lado correcto.</li>
+
+        <li style="margin-bottom:7px"><strong style="color:var(--text)">El vidrio proyectaba sombra con un τ fijo
+          de 0,30.</strong> Un reflectante de control solar (SHGC 0,26) y un vidrio simple claro (SHGC 0,82)
+          dejaban pasar exactamente lo mismo. Ahora cada acristalamiento transmite según sus propias
+          propiedades. Lo que hace falta no es el SHGC sino la <b>transmitancia solar directa τ_e</b>: el SHGC
+          incluye además la parte de la radiación que el vidrio absorbe y reemite hacia dentro, y esa parte no
+          cruza el vidrio como rayo, así que nunca llega a la superficie de detrás. De
+          <span style="font-family:var(--font-mono);font-size:.94em;color:var(--accent2)">SHGC = τ_e + N·α_e</span> con
+          <span style="font-family:var(--font-mono);font-size:.94em;color:var(--accent2)">τ_e + ρ_e + α_e = 1</span> y N = Rse/R_total —el reparto de
+          resistencias a los dos lados de la lámina que absorbe— sale τ_e sin introducir ningún parámetro
+          nuevo: todo viene del material. Contrastado con catálogo (EN 410): vidrio simple de 6 mm τ_e = 0,79
+          frente a 0,78 tabulado; reflectante solar 0,20 frente a ≈0,20. Se aplica además el factor de
+          ensuciamiento del vidrio obstáculo, que es una lámina distinta de la receptora.
+          <br><br>
+          Efecto medido por separado: <b>nulo</b> en cinco de los seis modelos de prueba, porque en ellos ningún
+          vidrio se interpone entre el sol y otra superficie; +0,08 °C de pico y +0,3 % de ganancia solar en
+          acristalamientos en el único que sí tiene vidrio delante de vidrio. Es una corrección de coherencia,
+          no de magnitud — hasta que se modele una doble piel o una galería acristalada.</li>
+
+        <li style="margin-bottom:7px"><strong style="color:var(--text)">La estabilización inicial usaba el clima
+          equivocado.</strong> El spin-up recorría las horas 0–167 del archivo, es decir la primera semana de
+          enero, y a continuación la simulación arrancaba también el 1 de enero: el edificio llegaba al 1 de
+          enero habiendo vivido ocho veces esa misma semana. En un año tipo cíclico la semana anterior a la
+          hora 0 es la <b>última</b> del archivo, y es la que se usa ahora.
+          <br><br>
+          Comprobado con una prueba que no depende de ninguna interpretación: en un año cíclico las primeras
+          24 h deben empalmar con las 24 h finales. Esa discontinuidad baja de <b>1,65 a 1,26 K</b> de media
+          sobre once zonas, y mejora en <b>todas</b>, hasta un −78 % en AULA-OP2. Las diferencias con el
+          comportamiento anterior quedan confinadas a los diez primeros días de enero; a partir de ahí las dos
+          series coinciden por debajo de 0,1 K en todas las horas del año. Un spin-up de cuatro semanas se
+          probó y se descartó: baja la discontinuidad un 1,4 % más, empeora en dos zonas y cuadruplica el
+          cálculo.
+          <br><br>
+          <b>Los buffers de media móvil, en cambio, se dejan como están.</b> La auditoría los marcaba como
+          hallazgo alto: se inicializan con 24 copias del valor actual, de modo que la media de las primeras
+          24 h mezcla condiciones ficticias con horas reales. Se midió sembrándolos con un error
+          <b>deliberado de +15 K</b>: la serie anual convergida se mueve como máximo <b>0,036 K</b>, muy por
+          debajo del propio criterio de aceptación de la auditoría (&lt;0,1 K), porque el warm-up reescribe
+          cada casilla decenas de veces antes de que empiece el cálculo. Forzar los 8 ciclos en vez de dejar
+          actuar el criterio adaptativo mueve la serie 0,015 K: la convergencia por media semanal tampoco se
+          detiene demasiado pronto. Sin problema que arreglar, no se toca el bucle caliente.</li>
+
+        <li style="margin-bottom:7px"><strong style="color:var(--text)">Nuevo: diagnóstico de convergencia
+          visible.</strong> Al terminar cada simulación, el registro informa del empalme cíclico
+          1-ene ↔ 31-dic por zona, y el informe lo lleva en la cabecera. Si el warm-up no alcanza la
+          tolerancia, o el empalme supera 3 K en alguna zona, el aviso sale resaltado en el propio informe —que
+          es el documento que se imprime y se comparte, donde el registro de pantalla no llega.</li>
       </ul>
 
       <div style="font-size:.8rem;font-weight:700;color:var(--accent);text-transform:uppercase;letter-spacing:.06em;border-bottom:1px solid var(--border);padding-bottom:4px;margin:20px 0 8px">Corregido en v12.13</div>
@@ -30225,12 +30481,31 @@ function mostrarAcercaDe(){
       el desfase térmico <em>φ</em> (horas) y la admitancia <em>Y</em>. La temperatura sol-aire que ve la cara interior
       no es la exterior cruda sino una versión retardada y atenuada por la masa térmica:
       ${CODE('Te_efectiva = Te_media + f · (Te_sol(t−φ) − Te_media)')}
-      <br>
+      Con la matriz montada de interior a exterior, <em>f</em> y <em>φ</em> salen del elemento
+      <span style="font-family:var(--font-mono)">M[0][1]</span> —el que liga la temperatura de una cara con el
+      flujo de la otra—, que es la transmitancia térmica periódica de la ISO 13786. Dos casos de respuesta
+      conocida fijan el elemento sin ambigüedad: un muro sin masa debe dar <em>f</em> = 1 exactamente, y un muro
+      semiinfinito <em>f</em> → 0. Valores de referencia: hormigón de 200 mm <em>f</em> = 0,53 con φ = 5,6 h;
+      ladrillo macizo de 220 mm <em>f</em> = 0,57 con φ = 5,8 h; cubierta de hormigón con aislante
+      <em>f</em> = 0,27 con φ = 6,4 h. Un vidrio o una chapa dan <em>f</em> ≈ 1: sin masa no hay amortiguación.
+      <br><br>
       <strong>Resolución temporal.</strong> El cálculo se ejecuta en sub-pasos horarios (STEPS=3 por defecto) con
       el método de Euler implícito sobre la matriz de capacitancias acopladas (sistema N×N para N zonas).
       Esto asegura estabilidad numérica con paso de 20 min ante eventos súbitos (apertura de ventanas, encendido
-      de iluminación). Se realiza un <strong>spin-up</strong> de 2 pasadas × 7 días al inicio para eliminar la
-      dependencia de la condición inicial T_zona = 20 °C.
+      de iluminación).
+      <br><br>
+      <strong>Estabilización inicial (spin-up).</strong> Antes de calcular el año, BioSim recorre repetidamente la
+      semana que <em>precede</em> al periodo simulado —en un año tipo cíclico, la última semana del archivo— hasta
+      que la temperatura media de cada zona deja de cambiar más de 0,4 °C entre ciclos, con un mínimo de 2 y un
+      máximo de 8 ciclos de 7 días. Es el criterio de convergencia de warm-up de EnergyPlus. Así el estado del
+      que arranca el 1 de enero es el que deja el clima anterior, y no la condición arbitraria T_zona = 20 °C.
+      <br><br>
+      Al terminar, el registro informa del <strong>empalme cíclico</strong>: cuánto se separan las primeras 24 h
+      del año de las 24 h finales, que en un año cíclico deberían coincidir. Es la comprobación de que el periodo
+      quedó convergido, más exigente que la media semanal. Valores normales medidos: 0,2 K en un aula ligera,
+      1,3–1,8 K en vivienda con masa, hasta 2,3 K donde la inercia del suelo domina. Si el warm-up no converge o
+      el empalme supera 3 K, el informe lo advierte en su cabecera: las primeras jornadas de enero pueden llevar
+      sesgo de arranque, el resto del año no.
     `)}
 
     ${SECCION('🧱 Biblioteca de Materiales y Cálculo de Propiedades', `
