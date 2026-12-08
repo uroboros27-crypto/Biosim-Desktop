@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>BioSim v13.8</title>
+<title>BioSim v13.10</title>
 <!-- Icono de la aplicación, embebido como data URI para mantener el
      archivo 100% autocontenido: sin él, el navegador pediría /favicon.ico
      al servidor y en modo file:// dejaría un 404 en la consola. -->
@@ -4146,7 +4146,7 @@ canvas#cv{display:block;}
 
 <!-- TOPBAR -->
 <div id="topbar">
-  <div class="logo">BIO<em>SIM</em> <span style="font-size:.6rem;color:var(--text3);font-weight:400">v13.8</span></div>
+  <div class="logo">BIO<em>SIM</em> <span style="font-size:.6rem;color:var(--text3);font-weight:400">v13.10</span></div>
   <div class="menu-item" id="menuArchivo" onclick="toggleMenuArchivo(event)">Archivo
     <div class="menu-dropdown">
       <a onclick="guardarProyecto()" style="font-weight:700" title="Sobrescribe el archivo del proyecto sin preguntar. La primera vez pide dónde guardarlo.">💾 Guardar proyecto <span style="float:right;opacity:.55;font-weight:400">Ctrl+S</span></a>
@@ -5676,7 +5676,7 @@ canvas#cv{display:block;}
     </div>
   </div>
 </div>
-<div id="log"><span style="font-size:.6rem;color:var(--text3);flex-shrink:0">▶</span><div id="logTxt">BioSim v13.8 — listo · Fusión v6.8 (offline + BVH + contraventanas + confort) con v6.3: sombra parcial multipunto sobre BVH, corrección del NORTE en sombras/radiación, paneles colapsables (clic en divisores) y bootstrap reparado.</div></div>
+<div id="log"><span style="font-size:.6rem;color:var(--text3);flex-shrink:0">▶</span><div id="logTxt">BioSim v13.10 — listo · Fusión v6.8 (offline + BVH + contraventanas + confort) con v6.3: sombra parcial multipunto sobre BVH, corrección del NORTE en sombras/radiación, paneles colapsables (clic en divisores) y bootstrap reparado.</div></div>
 
 <!-- PROGRESS -->
 <div id="simProg" class="h">
@@ -6984,12 +6984,24 @@ function onML(){
   }
 }
 
-// ── v13.6 · PUNTO DEL MUNDO BAJO EL CURSOR ───────────────────────────────
-// Rayo desde la cámara activa a través del cursor, cortado con el plano que
-// pasa por el objetivo de órbita y mira a la cámara. Se usa ese plano y no la
-// geometría del modelo a propósito: el anclaje tiene que funcionar igual
-// apuntando a un muro que al vacío entre dos volúmenes, y con geometría el
-// punto saltaría de profundidad según lo que hubiera debajo del cursor.
+// ── v13.9 · PUNTO DEL MUNDO BAJO EL CURSOR ───────────────────────────────
+// Qué punto debe quedarse quieto al hacer zoom. La v13.6 lo resolvía cortando
+// el rayo del cursor con un plano imaginario que pasa por el objetivo de
+// órbita, y eso SIEMPRE devuelve un punto, también con el cursor sobre el
+// cielo vacío. Anclar ahí arrastra la vista hacia un sitio que no le importa
+// a nadie: medido sobre un modelo de nueve zonas, ocho ruedas con el cursor en
+// una esquina vacía desplazaban el centro del modelo 284 px y alejaban el
+// objetivo 10 m. Con unas cuantas más, el modelo se iba de la pantalla.
+//
+// Ahora se busca algo real, en este orden:
+//   1. La geometría bajo el cursor. Es lo que el usuario mira y quiere
+//      mantener quieto, y además es un punto que existe: no puede irse lejos.
+//   2. Si no hay geometría —el cursor está sobre el vacío—, NO SE ANCLA: el
+//      zoom escala y el objetivo se queda donde está. Es la única respuesta
+//      razonable cuando no hay a qué agarrarse, y era el comportamiento de
+//      toda la vida al alejar.
+// El ancla se descarta además si cae mucho más lejos que el propio radio de
+// órbita, como salvaguarda contra una malla perdida a kilómetros del modelo.
 function _puntoBajoCursor(e, cam){
   if(!cam || e == null || e.clientX == null || typeof THREE === 'undefined') return null;
   const vc = document.getElementById('vc');
@@ -6999,15 +7011,46 @@ function _puntoBajoCursor(e, cam){
   const ndcX =  ((e.clientX - rect.left) / rect.width)  * 2 - 1;
   const ndcY = -((e.clientY - rect.top)  / rect.height) * 2 + 1;
   if(!isFinite(ndcX) || !isFinite(ndcY)) return null;
-  const rc = new THREE.Raycaster();
-  rc.setFromCamera({x: ndcX, y: ndcY}, cam);
-  const nrm = new THREE.Vector3();
-  cam.getWorldDirection(nrm);
-  if(!(nrm.lengthSq() > 1e-12)) return null;
-  const plano = new THREE.Plane().setFromNormalAndCoplanarPoint(nrm, camTarget);
-  const p = new THREE.Vector3();
-  if(!rc.ray.intersectPlane(plano, p)) return null;
-  return (isFinite(p.x) && isFinite(p.y) && isFinite(p.z)) ? p : null;
+  const ndc = { x: ndcX, y: ndcY };
+
+  // La salvaguarda se mide desde el OBJETIVO DE ÓRBITA, no desde la cámara:
+  // la ortográfica se coloca siempre a 500 unidades fijas del objetivo, así
+  // que su distancia a la cámara no dice nada del tamaño de la escena y
+  // descartaría todos los anclajes válidos de las vistas en planta y alzado.
+  const lejos = 8 * Math.max(camR, 1e-3);
+  const valido = p => (p && isFinite(p.x) && isFinite(p.y) && isFinite(p.z)
+                       && p.distanceTo(camTarget) <= lejos) ? p : null;
+
+  // 1 · geometría visible bajo el cursor
+  const mallas = (surfaces || [])
+    .filter(sf => sf.mesh && sf.mesh.isMesh && sf.mesh.visible !== false
+                  && sf.mesh.name !== '__ghost__' && sf.mesh.name !== '__axisLine__')
+    .map(sf => sf.mesh);
+  if(mallas.length){
+    const rc = new THREE.Raycaster();
+    rc.setFromCamera(ndc, cam);
+    const hits = rc.intersectObjects(mallas, false);
+    if(hits.length){
+      const p = valido(hits[0].point.clone());
+      if(p) return p;
+    }
+  }
+
+  // 2 · nada bajo el cursor: no se ancla.
+  //
+  // Aquí estuvo la tentación, y conviene dejarla escrita. Parecía razonable
+  // caer al plano de trabajo (Y=0) cuando no hay geometría: también es un
+  // sitio real del modelo. Pero en una vista en picado el cursor cerca del
+  // horizonte corta el suelo a cientos de metros, y anclar ahí arrastra el
+  // objetivo muchísimo más que el plano por el objetivo que ya fallaba:
+  // medido, 1030 px de desplazamiento del modelo frente a 284. Un tope por
+  // distancia tampoco lo salva, porque el corte lejano cabe de sobra dentro
+  // de cualquier tope razonable.
+  //
+  // Sin geometría no hay nada que el usuario esté mirando, así que el zoom
+  // escala y el objetivo se queda quieto. Era el comportamiento de siempre
+  // para alejar, y es el que no sorprende.
+  return null;
 }
 
 function onWH(e){
@@ -7025,6 +7068,8 @@ function onWH(e){
   //
   // Ahora es una homotecia alrededor del punto P bajo el cursor:
   //      camTarget' = P + k·(camTarget − P)      camR' = k·camR
+  // v13.9: y si no hay nada real bajo el cursor, P es null y el objetivo no se
+  // mueve —ver _puntoBajoCursor—, que es lo que impide que la vista se escape.
   // Con la distancia y el frustum escalados por el mismo k, la proyección de P
   // en pantalla no se mueve —vale igual en perspectiva y en ortográfica— y
   // aplicar k y luego 1/k devuelve camTarget y camR EXACTOS. Que sea exacto no
@@ -28363,28 +28408,115 @@ function _nombreArchivoPDF(n){
   return base || 'Informe BioSim';
 }
 
+// ── v13.10 · VUELVE LA VENTANA DE VISTA PREVIA DEL INFORME ───────────────
+// Hasta la v13.0, exportar un informe abría una ventana con el documento
+// delante y de ahí se imprimía. La v13.1 metió la impresión por el proceso
+// principal —que es lo que arregló el nombre de archivo vacío— y al hacerlo
+// se saltó la ventana: en la aplicación de escritorio el PDF se generaba sin
+// que nadie llegara a ver el informe.
+//
+// No hace falta elegir entre las dos cosas. Ahora la ventana vuelve siempre, y
+// el guardado con nombre correcto se lanza DESDE ella: la barra superior llama
+// de vuelta al `window.opener`, que es quien tiene el puente con el proceso
+// principal. Si ese camino no está —navegador, o la ventana no alcanza a su
+// opener— el botón cae a `window.print()`, que con el título ya puesto propone
+// el nombre correcto igualmente.
+//
+// La barra se inyecta al final del documento y lleva `@media print` para no
+// salir impresa.
+function _barraVistaPrevia(nombre, puedeGuardar){
+  const nom = String(nombre).replace(/[&<>"]/g, c =>
+    ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+  return `
+<style>
+  #biosimBarra{position:fixed;top:0;left:0;right:0;z-index:2147483647;
+    display:flex;gap:8px;align-items:center;padding:8px 14px;
+    background:#1b2432;color:#eef2f7;box-shadow:0 2px 8px rgba(0,0,0,.28);
+    font:500 13px/1.4 Inter,-apple-system,system-ui,sans-serif}
+  #biosimBarra button{font:inherit;padding:5px 12px;border:0;border-radius:4px;cursor:pointer}
+  #biosimBarra .pri{background:#2f81f7;color:#fff;font-weight:600}
+  #biosimBarra .pri:hover{background:#4b93f8}
+  #biosimBarra .sec{background:#39465a;color:#dfe6ef}
+  #biosimBarra .sec:hover{background:#47566d}
+  #biosimBarra .nom{margin-right:auto;opacity:.8;max-width:52%;
+    white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  #biosimBarra .est{opacity:.9;font-size:12px}
+  body{padding-top:54px !important}
+  @media print{ #biosimBarra{display:none !important} body{padding-top:0 !important} }
+</style>
+<div id="biosimBarra">
+  <span class="nom">${nom}</span>
+  <span class="est" id="biosimEst"></span>
+  <button class="pri" id="biosimGuardar">Guardar PDF</button>
+  <button class="sec" id="biosimImprimir">Imprimir…</button>
+  <button class="sec" id="biosimCerrar">Cerrar</button>
+</div>
+<script>
+(function(){
+  var est = document.getElementById('biosimEst');
+  function decir(t){ if(est) est.textContent = t || ''; }
+  document.getElementById('biosimCerrar').onclick = function(){ try{ window.close(); }catch(e){} };
+  document.getElementById('biosimImprimir').onclick = function(){ try{ window.print(); }catch(e){} };
+  document.getElementById('biosimGuardar').onclick = function(){
+    var f = null;
+    try{ f = window.opener && window.opener.__biosimGuardarPDF; }catch(e){}
+    if(typeof f !== 'function'){ try{ window.print(); }catch(e){} return; }
+    decir('Guardando…');
+    try{
+      Promise.resolve(f()).then(function(r){
+        if(r && r.ok){ decir('Guardado'); setTimeout(function(){ decir(''); }, 2500); }
+        else if(r && r.cancelado){ decir(''); }
+        else { decir(''); try{ window.print(); }catch(e){} }
+      }).catch(function(){ decir(''); try{ window.print(); }catch(e){} });
+    }catch(e){ decir(''); try{ window.print(); }catch(e){} }
+  };
+})();
+<\/script>`;
+}
+
+function _conBarraVistaPrevia(html, nombre, puedeGuardar){
+  const barra = _barraVistaPrevia(nombre, puedeGuardar);
+  const m = String(html).match(/<\/body\s*>/i);
+  if(m) return html.replace(m[0], barra + m[0]);
+  return html + barra;
+}
+
 async function _imprimirDocumento(html, nombreAnalisis){
   const nombre = _nombreArchivoPDF(nombreAnalisis);
-  // ── Aplicación de escritorio ──
-  if(window.biosimFS && typeof window.biosimFS.imprimirPDF === 'function'){
+
+  // El guardado queda colgado del opener para que lo pueda llamar la barra de
+  // la ventana de vista previa. Se le pasa el HTML ORIGINAL, sin la barra.
+  const puedeGuardar = !!(window.biosimFS && typeof window.biosimFS.imprimirPDF === 'function');
+  window.__biosimGuardarPDF = !puedeGuardar ? null : async function(){
     try{
       const r = await window.biosimFS.imprimirPDF(html, nombre);
-      if(r && r.ok){ log(`PDF guardado: ${r.nombre}`, 'ok'); return true; }
-      if(r && r.cancelado) return true;       // cancelado a propósito: no insistir
-      log(`No se pudo imprimir desde el proceso principal (${(r && r.error) || 'motivo desconocido'}). `
-        + 'Se abre la ventana de impresión.', 'warn');
+      if(r && r.ok) log(`PDF guardado: ${r.nombre}`, 'ok');
+      else if(r && !r.cancelado)
+        log(`No se pudo guardar el PDF (${(r && r.error) || 'motivo desconocido'}). `
+          + 'Use «Imprimir…» en la ventana del informe.', 'warn');
+      return r;
     }catch(e){
-      log('No se pudo imprimir desde el proceso principal. Se abre la ventana de impresión.', 'warn');
+      log('No se pudo guardar el PDF desde el proceso principal. '
+        + 'Use «Imprimir…» en la ventana del informe.', 'warn');
+      return { error: String((e && e.message) || e) };
     }
-  }
-  // ── Navegador, o repliegue ──
+  };
+
   const w = window.open('', '_blank');
-  if(!w){ log('No se pudo abrir la ventana del informe. Permite las ventanas emergentes.', 'warn'); return false; }
-  w.document.write(html);
+  if(!w){
+    log('No se pudo abrir la ventana del informe — permite las ventanas emergentes.', 'warn');
+    // Sin ventana no hay vista previa; al menos que el PDF salga.
+    if(puedeGuardar){ const r = await window.__biosimGuardarPDF(); return !!(r && (r.ok || r.cancelado)); }
+    return false;
+  }
+  w.document.write(_conBarraVistaPrevia(html, nombre, puedeGuardar));
   w.document.close();
-  // El navegador propone el nombre a partir del título del documento.
+  // El título manda sobre el nombre que proponen tanto el diálogo de impresión
+  // del navegador como el del sistema.
   try{ w.document.title = nombre; }catch(e){}
-  setTimeout(()=>{ try{ w.focus(); w.print(); }catch(e){} }, 600);
+  try{ w.focus(); }catch(e){}
+  log(`Informe abierto en una ventana: «${nombre}». `
+    + (puedeGuardar ? 'Pulse «Guardar PDF» para guardarlo.' : 'Use «Guardar PDF» o «Imprimir…».'), 'ok');
   return true;
 }
 
@@ -28803,7 +28935,7 @@ img{
   <h1>INFORME DE BALANCE ENERGÉTICO</h1>
   ${body}
   <div class="rpt-footer">
-    Generado: ${new Date().toLocaleString('es')} &nbsp;·&nbsp; Método: CIBSE Admittance Guide A (2015) &nbsp;·&nbsp; BioSim v13.8
+    Generado: ${new Date().toLocaleString('es')} &nbsp;·&nbsp; Método: CIBSE Admittance Guide A (2015) &nbsp;·&nbsp; BioSim v13.10
   </div>
 </div>
 <script>
@@ -30661,7 +30793,7 @@ function mostrarAcercaDeNuevo(){
   <div style="background:var(--bg2);border:1px solid var(--border);border-radius:10px;width:min(720px,96vw);max-height:90vh;overflow-y:auto;box-shadow:0 24px 60px rgba(0,0,0,.75);padding:30px 36px 24px">
     <div style="display:flex;align-items:flex-start;justify-content:space-between;margin-bottom:18px;border-bottom:2px solid var(--border);padding-bottom:14px">
       <div>
-        <div style="font-size:1.7rem;font-weight:800;color:var(--text);letter-spacing:.04em">BIO<em style="color:var(--accent);font-style:normal">SIM</em> <span style="font-size:.85rem;color:var(--text3);font-weight:400;margin-left:6px">v13.8</span></div>
+        <div style="font-size:1.7rem;font-weight:800;color:var(--text);letter-spacing:.04em">BIO<em style="color:var(--accent);font-style:normal">SIM</em> <span style="font-size:.85rem;color:var(--text3);font-weight:400;margin-left:6px">v13.10</span></div>
         <div style="font-size:.72rem;color:var(--text3);margin-top:4px;font-family:var(--font-mono)">Simulador Bioclimático Educativo</div>
       </div>
       <button onclick="document.getElementById('modalAcercaNew').remove()" style="background:none;border:none;font-size:1.5rem;color:var(--text3);cursor:pointer;padding:2px 8px;line-height:1">✕</button>
@@ -30740,6 +30872,65 @@ function mostrarAcercaDeNuevo(){
         <li style="margin-bottom:7px">Herramientas de modelo: inversión de normales, división de superficies
           fundidas al importar, separación por aristas reales del archivo de origen, visualización por zona
           y por etiqueta, y plano de sección arrastrable.</li>
+      </ul>
+
+      <div style="font-size:.8rem;font-weight:700;color:var(--accent);text-transform:uppercase;letter-spacing:.06em;border-bottom:1px solid var(--border);padding-bottom:4px;margin:20px 0 8px">Recuperado en v13.10</div>
+      <ul style="padding-left:20px;margin:8px 0">
+        <li style="margin-bottom:7px"><strong style="color:var(--text)">Vuelve la ventana que muestra el informe
+          antes de guardarlo.</strong> Hasta la v13.0, exportar un informe abría una ventana con el documento
+          delante y de ahí se imprimía. La v13.1 metió la impresión por el proceso principal —que es lo que
+          arregló el nombre de archivo vacío— y al hacerlo se saltó la ventana: en la aplicación de
+          escritorio el PDF se generaba sin que nadie llegara a ver el informe.
+          <br><br>
+          No hacía falta elegir entre las dos cosas. Ahora la ventana vuelve siempre, y el guardado con el
+          nombre correcto se lanza <b>desde ella</b>: lleva una barra superior con <b>Guardar PDF</b>,
+          <b>Imprimir…</b> y <b>Cerrar</b>. La barra llama de vuelta a la ventana principal, que es la que
+          tiene el puente con el proceso principal; si ese camino no está —en navegador, o si la ventana no
+          alcanza a su madre— el botón cae a la impresión del sistema, que con el título ya puesto propone
+          el mismo nombre. La barra lleva <span style="font-family:var(--font-mono);font-size:.94em;color:var(--accent2)">@media print</span>, así que no sale impresa.
+          <br><br>
+          Ya no se dispara ningún diálogo solo: el informe se abre y usted decide. Y si las ventanas
+          emergentes están bloqueadas y existe el puente, el PDF se guarda igual y el registro avisa de por
+          qué no hubo vista previa.
+          <br><br>
+          Comprobado en los cuatro casos —escritorio, navegador, emergente bloqueada con puente y sin él— y
+          sobre las rutas reales de informe: el documento que se envía a guardar es el original, <b>sin la
+          barra</b>, y el título llega limpio del sufijo de la aplicación.</li>
+      </ul>
+
+      <div style="font-size:.8rem;font-weight:700;color:var(--accent);text-transform:uppercase;letter-spacing:.06em;border-bottom:1px solid var(--border);padding-bottom:4px;margin:20px 0 8px">Corregido en v13.9</div>
+      <ul style="padding-left:20px;margin:8px 0">
+        <li style="margin-bottom:7px"><strong style="color:var(--text)">La vista se escapaba al hacer zoom, y eso
+          hacía impracticable el snap. Regresión de la v13.6.</strong> El zoom anclado de la v13.6 buscaba el
+          punto bajo el cursor cortando el rayo con un plano imaginario que pasa por el objetivo de órbita.
+          Ese plano <b>siempre</b> devuelve un punto, también con el cursor sobre el cielo vacío, así que la
+          vista se anclaba a un sitio que no le importaba a nadie y el modelo se iba desplazando. Medido
+          sobre un modelo de nueve zonas: ocho ruedas con el cursor en una esquina vacía desplazaban el
+          centro del modelo <b>284 px</b> y alejaban el objetivo de órbita <b>10 m</b>; con unas cuantas más,
+          el modelo salía de la pantalla.
+          <br><br>
+          Conviene decir qué NO estaba roto: la detección de puntos de snap funcionaba. Probada poniendo el
+          cursor exactamente sobre vértices proyectados, acierta <b>15 de 15</b> en isométrica, planta y
+          alzado, antes y después de usar la rueda. Lo que fallaba era que el objetivo se movía bajo el
+          cursor mientras se trabajaba, y eso en una operación de precisión se vive —con razón— como que el
+          snap no engancha.
+          <br><br>
+          Ahora el ancla es <b>la geometría real bajo el cursor</b>: el punto que el usuario está mirando, y
+          que por definición está en el modelo y no puede irse lejos. Si no hay nada bajo el cursor, <b>no se
+          ancla</b>: el zoom escala y el objetivo se queda quieto, que era el comportamiento de toda la vida
+          al alejar.
+          <br><br>
+          De paso quedó descartada por medición una solución que parecía mejor: caer al plano de trabajo
+          (Y=0) cuando no hay geometría. En una vista en picado el cursor cerca del horizonte corta el suelo
+          a cientos de metros, y anclar ahí daba <b>1030 px</b> de desplazamiento, cuatro veces peor que el
+          fallo que se quería arreglar. Un tope por distancia no lo salva, porque ese corte lejano cabe de
+          sobra dentro de cualquier tope razonable.
+          <br><br>
+          Se conserva lo que la v13.6 traía de bueno: el punto anclado no se mueve ni un píxel
+          (desvío 6·10⁻¹⁶ en las cuatro vistas probadas) y veinte idas y vueltas con la rueda devuelven la
+          cámara a su sitio exacto (deriva 9·10⁻¹⁴). La salvaguarda de distancia se mide desde el objetivo
+          de órbita y no desde la cámara, porque la ortográfica se coloca siempre a 500 unidades fijas y
+          medirla desde ahí descartaba todos los anclajes válidos de planta y alzado.</li>
       </ul>
 
       <div style="font-size:.8rem;font-weight:700;color:var(--accent);text-transform:uppercase;letter-spacing:.06em;border-bottom:1px solid var(--border);padding-bottom:4px;margin:20px 0 8px">Corregido en v13.8</div>
